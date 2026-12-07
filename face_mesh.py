@@ -4,34 +4,58 @@ import argparse
 import json
 from pathlib import Path
 
-import mediapipe as mp
-import numpy as np
-from mediapipe.tasks.python import vision
 from PIL import Image, ImageDraw, ImageOps
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("image", type=Path)
-    parser.add_argument("output", type=Path, help="Output PNG")
-    parser.add_argument("--model", type=Path,
-                        default=Path(__file__).with_name("face_landmarker.task"))
-    parser.add_argument("--graph", type=Path, help="Optional graph JSON")
-    args = parser.parse_args()
+MODEL_PATH = Path(__file__).with_name("face_landmarker.task")
 
-    with Image.open(args.image) as source:
-        photo = ImageOps.exif_transpose(source).convert("RGB")
+
+def create_landmarker(model_path=MODEL_PATH):
+    import mediapipe as mp
+    from mediapipe.tasks.python import vision
+
     options = vision.FaceLandmarkerOptions(
-        base_options=mp.tasks.BaseOptions(model_asset_path=str(args.model)),
+        base_options=mp.tasks.BaseOptions(model_asset_path=str(model_path)),
         num_faces=2,
     )
-    with vision.FaceLandmarker.create_from_options(options) as model:
-        image = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.array(photo))
-        faces = model.detect(image).face_landmarks
-    if len(faces) != 1:
-        parser.error(f"Can anh co dung mot khuon mat. Tim thay {len(faces)}.")
+    return vision.FaceLandmarker.create_from_options(options)
 
-    landmarks = faces[0]
+
+class FaceDetectionError(ValueError):
+    pass
+
+
+def detect_landmarks(model, photo):
+    import mediapipe as mp
+    import numpy as np
+
+    image = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.asarray(photo))
+    faces = model.detect(image).face_landmarks
+    if len(faces) != 1:
+        raise FaceDetectionError(
+            "Không tìm thấy khuôn mặt. Hãy thử ảnh chân dung rõ nét."
+            if not faces else "Tìm thấy nhiều khuôn mặt. Hãy chọn ảnh chỉ có một người."
+        )
+    return faces[0]
+
+
+def analyze_face(image_path, model_path=MODEL_PATH):
+    photo = load_photo(image_path)
+    with create_landmarker(model_path) as model:
+        landmarks = detect_landmarks(model, photo)
+    return render_mesh(photo, landmarks)
+
+
+def load_photo(file):
+    with Image.open(file) as source:
+        if source.width * source.height > 25_000_000:
+            raise ValueError("Ảnh vượt quá giới hạn 25 megapixel.")
+        return ImageOps.exif_transpose(source).convert("RGB")
+
+
+def render_mesh(photo, landmarks):
+    from mediapipe.tasks.python import vision
+
     connections = vision.FaceLandmarksConnections
     mesh = connections.FACE_LANDMARKS_TESSELATION
     features = (connections.FACE_LANDMARKS_CONTOURS
@@ -51,18 +75,41 @@ def main():
     for x, y in vertices:
         draw.ellipse((x - 1, y - 1, x + 1, y + 1), fill=(234, 255, 252, 220))
 
+    graph = {
+        "model": "MediaPipe Face Landmarker",
+        "nodes": [{"x": p.x, "y": p.y, "z": p.z} for p in landmarks],
+        "edges": edges,
+    }
+    return preview, overlay, graph
+
+
+def save_comparison(output, preview, overlay):
+    width, height = preview.size
     comparison = Image.new("RGB", (2 * width + 12, height), "#162832")
     comparison.paste(preview, (0, 0))
     comparison.paste(overlay, (width + 12, 0))
-    comparison.save(args.output, format="PNG")
+    comparison.save(output, format="PNG")
+
+
+def save_graph(output, graph):
+    output.write_text(json.dumps(graph, separators=(",", ":")), encoding="utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("image", type=Path)
+    parser.add_argument("output", type=Path, help="Output PNG")
+    parser.add_argument("--model", type=Path, default=MODEL_PATH)
+    parser.add_argument("--graph", type=Path, help="Optional graph JSON")
+    args = parser.parse_args()
+    try:
+        preview, overlay, graph = analyze_face(args.image, args.model)
+    except (OSError, ValueError, RuntimeError) as error:
+        parser.error(str(error))
+    save_comparison(args.output, preview, overlay)
     if args.graph:
-        graph = {
-            "model": "MediaPipe Face Landmarker",
-            "nodes": [{"x": p.x, "y": p.y, "z": p.z} for p in landmarks],
-            "edges": edges,
-        }
-        args.graph.write_text(json.dumps(graph, separators=(",", ":")), encoding="utf-8")
-    print(f"{len(landmarks)} diem, {len(edges)} canh: {args.output}")
+        save_graph(args.graph, graph)
+    print(f"{len(graph['nodes'])} diem, {len(graph['edges'])} canh: {args.output}")
 
 
 if __name__ == "__main__":

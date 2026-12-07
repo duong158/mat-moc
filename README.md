@@ -1,6 +1,6 @@
 # matmoc
 
-Dự án Python nhận ảnh chân dung đã cắt sát một khuôn mặt và trả về mã người có ảnh mẫu gần nhất trong 40 người đã đăng ký (s1 đến s40). Ảnh đầu vào nên chụp chính diện, nền đơn giản, bố cục giống ảnh mẫu. Với người ngoài tập dữ liệu, chương trình vẫn trả về một mã trong tập.
+Matmoc là ứng dụng desktop tra cứu ảnh chân dung trong danh sách người đã đăng ký. Ứng dụng dùng MediaPipe để tìm điểm mốc, OpenCV SFace để trích đặc trưng khuôn mặt và SQLite để lưu hồ sơ. FastAPI cung cấp giao diện HTTP cục bộ dùng cùng dữ liệu. Dự án cũng có chế độ demo và bộ kiểm thử riêng cho 40 danh tính ORL (s1 đến s40).
 
 ## Chạy thử trên Windows
 
@@ -9,18 +9,49 @@ Mở PowerShell tại thư mục dự án. Các lệnh dưới đây dùng Pytho
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python -m pip install -r requirements.txt
-.\.venv\Scripts\python app.py predict examples/s1-9.png
-.\.venv\Scripts\python app.py test
+.\.venv\Scripts\python desktop.py
 ```
 
-Ảnh ví dụ có nhãn thật là s1. Thay đường dẫn bằng ảnh PNG hoặc JPEG của bạn để đối chiếu. Cơ sở dữ liệu đi kèm đã có đủ ảnh, nên hai lệnh cuối chạy được ngoại tuyến.
+## Đăng ký và tra cứu
+
+1. Mở **Hồ sơ → Đăng ký người**, nhập tên rồi chọn từ 1 đến 8 ảnh của cùng một người. Mỗi ảnh cần có đúng một khuôn mặt, nặng tối đa 10 MB và có tối đa 25 megapixel. Nếu một ảnh lỗi hoặc trùng tệp đã đăng ký, cả nhóm ảnh sẽ không được lưu.
+2. Chọn **Tra cứu ảnh** và dùng một ảnh chân dung khác. Ứng dụng hiển thị tên, mã hồ sơ và điểm tương đồng nếu có mẫu đạt ngưỡng. Ảnh dưới ngưỡng hiện **Không tìm thấy người phù hợp**.
+3. Trong **Hồ sơ**, chọn người để thêm ảnh, đổi tên hoặc xóa toàn bộ mẫu của hồ sơ.
+
+Hồ sơ lưu trong `face_profiles.sqlite3` cạnh mã nguồn và vẫn còn khi mở lại ứng dụng. Tệp này chứa tên, vector đặc trưng và dấu vân tay SHA-256 dùng để phát hiện tệp ảnh trùng. Ảnh gốc của hồ sơ không được lưu. Desktop và API dùng cùng tệp này. Có thể đặt biến môi trường `MATMOC_DB` để chọn vị trí khác.
+
+Tra cứu dùng điểm cosine lớn nhất giữa ảnh truy vấn và các ảnh mẫu. Ngưỡng mặc định là 0,45 và điểm hiển thị là độ tương đồng cosine. Mức phù hợp của ngưỡng phụ thuộc tập ảnh và điều kiện chụp.
+
+## API cục bộ
+
+```powershell
+.\.venv\Scripts\python -m uvicorn api:app --host 127.0.0.1 --port 8000
+```
+
+Mở [Swagger UI](http://127.0.0.1:8000/docs) để gọi API. API dùng cho máy cục bộ và không có xác thực tài khoản.
+
+| Phương thức | Đường dẫn | Dữ liệu |
+| --- | --- | --- |
+| GET | `/profiles` | Liệt kê hồ sơ và số mẫu |
+| POST | `/profiles` | Multipart `name` và một hoặc nhiều tệp `photos` |
+| POST | `/profiles/{id}/samples` | Multipart gồm các tệp `photos` bổ sung |
+| PATCH | `/profiles/{id}` | JSON `{"name": "Tên mới"}` |
+| DELETE | `/profiles/{id}` | Xóa hồ sơ và toàn bộ mẫu |
+| POST | `/search` | Multipart gồm một tệp `photo`, trả trạng thái `matched`, `unknown` hoặc `empty` |
 
 ## Xem lưới điểm khuôn mặt
+
+Nút **Demo ORL** hiển thị lưới và mã dự đoán cho ảnh mẫu đi kèm. Lần đầu có thể cần vài giây để học bộ phân loại ORL từ SQLite. Sau khi phân tích một ảnh, có thể dùng **Lưu PNG** để lưu hai ảnh cạnh nhau và **Xuất JSON** để lưu graph.
+
+```powershell
+.\.venv\Scripts\python desktop.py --demo
+```
+
+Bỏ `--demo` để mở cửa sổ trống.
 
 [MediaPipe Face Landmarker](https://developers.google.com/edge/mediapipe/solutions/vision/face_landmarker) ước lượng 478 điểm mốc trên khuôn mặt. Lệnh sau tạo ảnh PNG đặt ảnh gốc cạnh ảnh có lưới và xuất tọa độ cùng danh sách cạnh ra JSON.
 
 ```powershell
-.\.venv\Scripts\python -m pip install mediapipe==0.10.32
 .\.venv\Scripts\python face_mesh.py examples/s1-9.png examples/s1-9-mesh.png --graph examples/s1-9-mesh.json
 ```
 
@@ -32,6 +63,17 @@ Bộ ORL do Olivetti Research Laboratory (AT&T Laboratories Cambridge) cung cấ
 
 Tệp `faces.sqlite3` có bảng `samples`. Mỗi bản ghi chứa mã người (`person`), số thứ tự ảnh (`shot`), nhóm sử dụng (`split`) và dữ liệu ảnh gốc (`pgm`). Khóa chính là cặp mã người và số thứ tự ảnh. Ảnh số 1–8 thuộc nhóm đối chiếu, ảnh số 9–10 thuộc nhóm kiểm thử. Ảnh ví dụ là bản PNG của ảnh kiểm thử số 9 người s1.
 
-Chương trình thu nhỏ ảnh xám còn 32 × 40 pixel, trừ độ sáng trung bình và chuẩn hóa vector về độ dài 1. Kết quả là nhãn của ảnh đối chiếu có độ tương đồng cosine cao nhất. Lệnh `test` đếm số lần dự đoán đúng trên 80 ảnh giữ riêng.
+MediaPipe tìm các điểm mốc để căn chỉnh mặt. [SFace](https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface) trích vector 128 chiều từ ảnh đã căn chỉnh. Bộ phân loại tuyến tính có điều chuẩn ridge học từ 320 ảnh mẫu trong SQLite, rồi chọn lớp có điểm cao nhất. Lệnh `test` đánh giá 80 ảnh giữ riêng và tính ảnh không phát hiện được mặt là dự đoán sai.
 
 Để tạo lại dữ liệu, chạy `python app.py prepare` trong môi trường đã cài các thư viện. Lệnh tải tệp ZIP từ Cambridge, xác minh SHA-256 rồi nhập ảnh vào SQLite trong một giao dịch. Nếu đã có ZIP, dùng `python app.py prepare --archive duong-dan/att_faces.zip`.
+
+## Kiểm thử
+
+```powershell
+.\.venv\Scripts\python app.py predict examples/s1-9.png
+.\.venv\Scripts\python app.py test
+.\.venv\Scripts\python app.py evaluate-search
+.\.venv\Scripts\python -m unittest -v test_gallery
+```
+
+`test` đo phân loại trong 40 người ORL và luôn chọn một mã khi ảnh hợp lệ. `evaluate-search` đăng ký các mẫu của 20 người rồi tra cứu bằng 40 ảnh giữ riêng của họ và 40 ảnh của 20 người còn lại. Kết quả báo số ảnh nhận đúng, nhầm, bỏ sót và số ảnh người lạ bị nhận nhầm tại ngưỡng mặc định. `test_gallery` dùng một SQLite tạm để kiểm tra luồng lưu, mở lại, tra cứu, thêm ảnh, đổi tên và xóa.

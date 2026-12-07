@@ -7,9 +7,6 @@ import sqlite3
 from urllib.request import urlopen
 from zipfile import ZipFile
 
-import numpy as np
-from PIL import Image, ImageOps
-
 ROOT = Path(__file__).resolve().parent
 DB = ROOT / "faces.sqlite3"
 URL = "https://www.cl.cam.ac.uk/Research/DTG/attarchive/pub/data/att_faces.zip"
@@ -39,15 +36,70 @@ def prepare(archive):
     print("SQLite: 320 gallery + 80 test.")
 
 
-def descriptor(file):
-    with Image.open(file) as im:
-        gray = ImageOps.exif_transpose(im).convert("L").resize((32, 40), Image.Resampling.LANCZOS)
-        pixels = np.asarray(gray, dtype=np.float32).ravel()
-    centered = pixels - pixels.mean()
-    norm = np.linalg.norm(centered)
-    if norm == 0:
-        raise ValueError("Anh mot mau, khong the doi chieu.")
-    return centered / norm
+def load_recognizer():
+    from recognition import Recognizer
+
+    with sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True) as db:
+        samples = db.execute(
+            "SELECT person, pgm FROM samples WHERE split='gallery' ORDER BY person, shot"
+        ).fetchall()
+    return Recognizer(samples)
+
+
+def evaluate_search():
+    from contextlib import closing
+    from face_mesh import FaceDetectionError, create_landmarker
+    from gallery import MATCH_THRESHOLD, Profile, find_match
+    from recognition import FaceEncoder
+
+    # Register s1 through s20. Test images from s21 through s40 simulate unseen identities.
+    with closing(sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True)) as db:
+        rows = db.execute("""SELECT person, split, pgm FROM samples
+            WHERE split = 'test' OR person <= 20 ORDER BY split, person, shot""").fetchall()
+    encoder = FaceEncoder()
+    samples, queries = [], []
+    with create_landmarker() as detector:
+        for person, split, raw in rows:
+            try:
+                vector = encoder.embedding(io.BytesIO(raw), detector)
+            except FaceDetectionError:
+                vector = None
+            if split == "test":
+                queries.append((person, vector))
+            elif vector is not None:
+                samples.append((Profile(person, f"s{person}", 0), vector))
+
+    if {profile.id for profile, _ in samples} != set(range(1, 21)):
+        raise ValueError("Không đủ mẫu hợp lệ để đánh giá 20 danh tính đăng ký.")
+    known_total = sum(person <= 20 for person, _ in queries)
+    unknown_total = len(queries) - known_total
+    if not known_total or not unknown_total:
+        raise ValueError("SQLite thiếu ảnh truy vấn của người đã đăng ký hoặc người lạ.")
+
+    correct = wrong_known = missed_known = false_accept = rejected_unknown = invalid = 0
+    for person, vector in queries:
+        if vector is None:
+            invalid += 1
+            missed_known += person <= 20
+            continue
+        match = find_match(vector, samples)
+        if person <= 20:
+            if match.profile is None:
+                missed_known += 1
+            elif match.profile.id == person:
+                correct += 1
+            else:
+                wrong_known += 1
+        elif match.profile is None:
+            rejected_unknown += 1
+        else:
+            false_accept += 1
+
+    print(f"Nguong cosine: {MATCH_THRESHOLD:.2f} | {len(samples)} mau dang ky")
+    print(f"Nguoi da dang ky: dung {correct}/{known_total}, nham {wrong_known}, bo sot {missed_known}")
+    print(f"Nguoi la: nhan nham {false_accept}/{unknown_total} ({false_accept / unknown_total:.1%}), "
+          f"tu choi theo diem {rejected_unknown}")
+    print(f"Anh truy van khong co dung mot mat: {invalid}")
 
 
 def main():
@@ -55,6 +107,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("prepare").add_argument("--archive", type=Path)
     commands.add_parser("test")
+    commands.add_parser("evaluate-search", help="Measure ORL search for enrolled and unseen identities")
     commands.add_parser("predict").add_argument("image", type=Path)
     args = parser.parse_args()
     if args.command == "prepare":
@@ -62,21 +115,31 @@ def main():
         return
     if not DB.is_file():
         parser.error("Chay python app.py prepare truoc.")
+    if args.command == "evaluate-search":
+        evaluate_search()
+        return
+    from face_mesh import FaceDetectionError, create_landmarker
+
+    classifier = load_recognizer()
+    if args.command == "predict":
+        with create_landmarker() as detector:
+            print(f"Nhan dien: s{classifier.predict(args.image, detector)}")
+        return
+
     with sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True) as db:
-        rows = db.execute("SELECT person, pgm FROM samples WHERE split='gallery' ORDER BY person, shot").fetchall()
-        labels = [person for person, _ in rows]
-        gallery = np.stack([descriptor(io.BytesIO(raw)) for _, raw in rows])
-
-        def predict(file):
-            scores = np.einsum("ij,j->i", gallery, descriptor(file))
-            return labels[int(scores.argmax())]
-
-        if args.command == "predict":
-            print(f"Mau gan nhat: s{predict(args.image)}")
-        else:
-            tests = db.execute("SELECT person, pgm FROM samples WHERE split='test'").fetchall()
-            correct = sum(predict(io.BytesIO(raw)) == person for person, raw in tests)
-            print(f"Dung {correct}/{len(tests)} ({correct / len(tests):.2%})")
+        tests = db.execute("SELECT person, pgm FROM samples WHERE split='test'").fetchall()
+    if not tests:
+        parser.error("SQLite không có ảnh kiểm thử.")
+    correct, no_face = 0, 0
+    with create_landmarker() as detector:
+        for person, raw in tests:
+            try:
+                correct += classifier.predict(io.BytesIO(raw), detector) == person
+            except FaceDetectionError:
+                no_face += 1
+    print(f"Anh huan luyen hop le: {classifier.training_count}")
+    print(f"Anh kiem thu khong co dung mot mat: {no_face}")
+    print(f"Dung {correct}/{len(tests)} ({correct / len(tests):.2%})")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,4 @@
+__pycache__/
+.venv/
+.agents/
+/face_profiles.sqlite3*
