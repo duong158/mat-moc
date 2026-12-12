@@ -2,7 +2,9 @@
 
 from dataclasses import dataclass
 import io
+import os
 from pathlib import Path
+import sys
 
 import cv2
 import numpy as np
@@ -11,9 +13,41 @@ import onnxruntime as ort
 from face_mesh import FaceDetectionError, detect_landmarks, load_photo
 
 
-MODELS_DIR = Path(__file__).with_name("models")
-DET_MODEL = MODELS_DIR / "det_10g.onnx"
-REC_MODEL = MODELS_DIR / "w600k_r50.onnx"
+def _bundle_root() -> Path:
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        if (exe_dir / "models").is_dir():
+            return exe_dir
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return Path(meipass)
+        return exe_dir
+    return Path(__file__).resolve().parent
+
+
+def _resolve_model(filename: str) -> Path:
+    if getattr(sys, "frozen", False):
+        exe_candidate = Path(sys.executable).resolve().parent / "models" / filename
+        if exe_candidate.is_file():
+            return exe_candidate
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            meipass_candidate = Path(meipass) / "models" / filename
+            if meipass_candidate.is_file():
+                return meipass_candidate
+    return Path(__file__).resolve().parent / "models" / filename
+
+
+MODELS_DIR = _bundle_root() / "models"
+DET_MODEL = _resolve_model("det_10g.onnx")
+REC_MODEL = _resolve_model("w600k_r50.onnx")
+
+
+def _ort_session(model_path: Path) -> ort.InferenceSession:
+    opts = ort.SessionOptions()
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    opts.intra_op_num_threads = max(1, min(4, (os.cpu_count() or 4) // 2))
+    return ort.InferenceSession(str(model_path), sess_options=opts, providers=["CPUExecutionProvider"])
 
 ARCFACE_DST = np.array(
     [
@@ -69,7 +103,7 @@ class SCRFDDetector:
     def __init__(self, model_path: Path = DET_MODEL):
         if not model_path.is_file():
             raise FileNotFoundError(f"Thiếu model SCRFD tại {model_path}.")
-        self.session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+        self.session = _ort_session(model_path)
         self.input_name = self.session.get_inputs()[0].name
         self._centers: dict[int, np.ndarray] = {}
 
@@ -177,7 +211,7 @@ class FaceEncoder:
         if not rec_model.is_file():
             raise FileNotFoundError(f"Thiếu model ArcFace tại {rec_model}.")
         self.detector = SCRFDDetector(det_model)
-        self.rec_session = ort.InferenceSession(str(rec_model), providers=["CPUExecutionProvider"])
+        self.rec_session = _ort_session(rec_model)
         self.rec_input = self.rec_session.get_inputs()[0].name
 
     @staticmethod

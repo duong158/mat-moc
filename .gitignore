@@ -3,3 +3,5 @@ __pycache__/
 .agents/
 /face_profiles.sqlite3*
 models/w600k_r50.onnx
+build/
+dist/

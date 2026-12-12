@@ -2,27 +2,30 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import io
+import json
 from pathlib import Path
 import sqlite3
 import sys
 from time import monotonic
 
 import cv2
+import numpy as np
 from PIL import Image
-from PySide6.QtCore import QRect, QTimer, Qt
+from PySide6.QtCore import QPointF, QRect, QRectF, QSize, QTimer, Qt
 from PySide6.QtGui import (
-    QColor, QFont, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut,
+    QColor, QFont, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut,
 )
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
-    QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QMessageBox,
-    QProgressBar, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
+    QFormLayout, QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget,
+    QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider, QStackedWidget,
+    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from auth import AdminAuth, AdminAuthError
-from gallery import MAX_BATCH, FaceDirectory, read_photo_path
-from recognition import FaceEncoder
+from face_mesh import load_photo
+from gallery import MATCH_THRESHOLD, MAX_BATCH, FaceDirectory, read_photo_path
 
 
 BACKGROUND = "#F4F6F5"
@@ -37,6 +40,7 @@ BORDER = "#DCE4E0"
 ERROR = "#C0392B"
 IMAGE_FILTER = "Ảnh (*.png *.jpg *.jpeg *.webp *.bmp *.pgm);;Tất cả tệp (*.*)"
 VIDEO_FILTER = "Video (*.mp4 *.avi *.mov *.mkv);;Tất cả tệp (*.*)"
+VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv"}
 
 STYLESHEET = f"""
 QWidget {{
@@ -58,11 +62,10 @@ QFrame#PersonCard {{
     border: 1px solid #E2EAE6;
     border-radius: 10px;
 }}
-QLabel#StageArea {{
-    background-color: {STAGE_BG};
-    color: #9FB2AB;
-    border-radius: 8px;
-    font-size: 14px;
+QFrame#MediaBar {{
+    background-color: #F6F9F8;
+    border: 1px solid #E2EAE6;
+    border-radius: 9px;
 }}
 QLabel#PreviewArea {{
     background-color: #EEF3F1;
@@ -163,15 +166,21 @@ QPushButton#GhostChip:hover:!disabled {{
     border-color: {ACCENT};
     color: {ACCENT};
 }}
-QLineEdit, QComboBox {{
+QLineEdit, QComboBox, QDoubleSpinBox {{
     background-color: {SURFACE};
     color: {INK};
     border: 1px solid #C6D3CD;
     border-radius: 8px;
-    padding: 6px 10px;
+    padding: 5px 9px;
     font-size: 12.5px;
 }}
-QLineEdit:focus, QComboBox:focus {{
+QDoubleSpinBox {{
+    padding: 3px 6px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 600;
+}}
+QLineEdit:focus, QComboBox:focus, QDoubleSpinBox:focus {{
     border-color: {ACCENT};
 }}
 QListWidget {{
@@ -197,17 +206,75 @@ QProgressBar::chunk {{
     background-color: {ACCENT};
     border-radius: 3px;
 }}
+QSlider::groove:horizontal {{
+    height: 5px;
+    background: #DCE4E0;
+    border-radius: 2px;
+}}
+QSlider::sub-page:horizontal {{
+    background: {ACCENT};
+    border-radius: 2px;
+}}
+QSlider::handle:horizontal {{
+    background: {ACCENT};
+    border: 2px solid #FFFFFF;
+    width: 13px;
+    height: 13px;
+    margin: -5px 0;
+    border-radius: 7px;
+}}
+QSlider::handle:horizontal:hover {{
+    background: {ACCENT_HOVER};
+}}
 QScrollArea {{
     border: none;
     background: transparent;
 }}
+QScrollBar:vertical {{
+    background: transparent;
+    width: 7px;
+    margin: 2px 0;
+}}
+QScrollBar::handle:vertical {{
+    background: #CBD6D1;
+    border-radius: 3px;
+    min-height: 28px;
+}}
+QScrollBar::handle:vertical:hover {{
+    background: #A4B6AF;
+}}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+    background: transparent;
+    height: 0;
+}}
+QScrollBar:horizontal {{
+    background: transparent;
+    height: 7px;
+    margin: 0 2px;
+}}
+QScrollBar::handle:horizontal {{
+    background: #CBD6D1;
+    border-radius: 3px;
+    min-width: 28px;
+}}
+QScrollBar::handle:horizontal:hover {{
+    background: #A4B6AF;
+}}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
+    background: transparent;
+    width: 0;
+}}
 QTableWidget {{
     background-color: {SURFACE};
+    alternate-background-color: #FAFDFB;
     border: 1px solid {BORDER};
     border-radius: 8px;
     gridline-color: #E4ECE7;
     selection-background-color: #DCECE6;
     selection-color: {INK};
+    outline: 0;
 }}
 QHeaderView::section {{
     background-color: #F6F9F7;
@@ -218,6 +285,28 @@ QHeaderView::section {{
     font-weight: 600;
 }}
 """
+
+
+def _asset_path(rel: str) -> Path:
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidate = Path(meipass) / rel
+            if candidate.exists():
+                return candidate
+        exe_candidate = Path(sys.executable).resolve().parent / rel
+        if exe_candidate.exists():
+            return exe_candidate
+    return Path(__file__).resolve().parent / rel
+
+
+def _format_time(seconds: float) -> str:
+    total = max(0, int(seconds))
+    hrs, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    if hrs:
+        return f"{hrs}:{mins:02d}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
 
 
 def pil_to_pixmap(image: Image.Image) -> QPixmap:
@@ -254,46 +343,185 @@ def rounded_avatar(image: Image.Image | None, size: int = 52) -> QPixmap:
     return canvas
 
 
-class ImagePanel(QLabel):
-    def __init__(self, placeholder="Chưa có nguồn phát", stage=False):
-        super().__init__(placeholder)
-        self.setObjectName("StageArea" if stage else "PreviewArea")
-        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+class StageViewport(QWidget):
+    """High-DPI stage widget: direct paintEvent scaling and crisp screen-space vector overlays."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.setMinimumSize(180, 180)
-        self._pixmap = None
-        self._placeholder = placeholder
+        self.setMinimumSize(320, 220)
+        self._pixmap: QPixmap | None = None
+        self._boxes: list[tuple[tuple[float, float, float, float], str, str]] = []
+        self._smooth = True
+        self._drag_active = False
+        self._empty_title = "Sẵn sàng nhận diện khuôn mặt"
+        self._empty_hint = "Chọn Mở video, Camera, Tra cứu ảnh hoặc kéo thả tệp vào đây"
 
-    def set_image(self, image: Image.Image | None, placeholder="Chưa có ảnh"):
-        self._placeholder = placeholder
-        self._pixmap = pil_to_pixmap(image) if image is not None else None
-        self._refresh()
-
-    def set_pixmap(self, pixmap: QPixmap | None, placeholder="Chưa có nguồn phát"):
-        self._placeholder = placeholder
+    def set_frame(
+        self,
+        pixmap: QPixmap | None,
+        boxes=None,
+        *,
+        smooth: bool = True,
+        empty_title: str | None = None,
+        empty_hint: str | None = None,
+    ):
         self._pixmap = pixmap
-        self._refresh()
+        self._boxes = list(boxes) if boxes else []
+        self._smooth = smooth
+        if empty_title is not None:
+            self._empty_title = empty_title
+        if empty_hint is not None:
+            self._empty_hint = empty_hint
+        self.update()
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._refresh()
+    def set_image(self, image: Image.Image | None, boxes=None, **kwargs):
+        pix = pil_to_pixmap(image) if image is not None else None
+        self.set_frame(pix, boxes=boxes, smooth=True, **kwargs)
 
-    def _refresh(self):
-        if self._pixmap is None or self.width() < 2 or self.height() < 2:
-            self.setPixmap(QPixmap())
-            self.setText(self._placeholder)
-            return
-        scaled = self._pixmap.scaled(
-            self.size(),
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
+    def set_drag_active(self, active: bool):
+        if self._drag_active != active:
+            self._drag_active = active
+            self.update()
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        bg_path = QPainterPath()
+        bg_path.addRoundedRect(rect, 9, 9)
+        painter.fillPath(bg_path, QColor(STAGE_BG))
+        painter.setClipPath(bg_path)
+
+        if self._pixmap is None or self._pixmap.isNull():
+            self._paint_empty_state(painter, rect)
+        else:
+            avail = self.rect().adjusted(4, 4, -4, -4)
+            scaled_size = self._pixmap.size().scaled(
+                avail.size(), Qt.AspectRatioMode.KeepAspectRatio
+            )
+            tx = avail.left() + (avail.width() - scaled_size.width()) // 2
+            ty = avail.top() + (avail.height() - scaled_size.height()) // 2
+            target = QRect(tx, ty, scaled_size.width(), scaled_size.height())
+
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, self._smooth)
+            painter.drawPixmap(target, self._pixmap)
+            if self._boxes:
+                self._paint_overlays(painter, target)
+
+        if self._drag_active:
+            painter.fillRect(rect, QColor(15, 118, 110, 42))
+            pen = QPen(QColor("#2DD4BF"), 2.5, Qt.PenStyle.DashLine)
+            painter.setPen(pen)
+            painter.drawRoundedRect(rect.adjusted(4, 4, -4, -4), 7, 7)
+
+            badge_w, badge_h = 240, 36
+            bx = rect.center().x() - badge_w / 2
+            by = rect.center().y() - badge_h / 2
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(14, 20, 18, 225))
+            painter.drawRoundedRect(QRectF(bx, by, badge_w, badge_h), 18, 18)
+            painter.setPen(QColor("#E6FFFA"))
+            painter.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
+            painter.drawText(
+                QRectF(bx, by, badge_w, badge_h),
+                Qt.AlignmentFlag.AlignCenter,
+                "Thả ảnh hoặc video để nhận diện",
+            )
+        painter.end()
+
+    def _paint_empty_state(self, painter: QPainter, rect: QRectF):
+        cx, cy = rect.center().x(), rect.center().y() - 20
+        box = QRectF(cx - 28, cy - 28, 56, 56)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#16231F"))
+        painter.drawRoundedRect(box, 14, 14)
+
+        # Corner scan brackets
+        pen = QPen(QColor("#2DD4BF"), 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        arm = 11.0
+        l, t, r, b = box.left() + 12, box.top() + 12, box.right() - 12, box.bottom() - 12
+        for pts in (
+            ((l, t + arm), (l, t), (l + arm, t)),
+            ((r - arm, t), (r, t), (r, t + arm)),
+            ((l, b - arm), (l, b), (l + arm, b)),
+            ((r - arm, b), (r, b), (r, b - arm)),
+        ):
+            painter.drawPolyline([QPointF(*p) for p in pts])
+
+        painter.setPen(QColor("#E2ECE8"))
+        painter.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
+        painter.drawText(
+            QRectF(24, cy + 40, rect.width() - 48, 26),
+            Qt.AlignmentFlag.AlignCenter,
+            self._empty_title,
         )
-        self.setPixmap(scaled)
+
+        painter.setPen(QColor("#8FA49C"))
+        painter.setFont(QFont("Segoe UI", 9.5))
+        painter.drawText(
+            QRectF(24, cy + 66, rect.width() - 48, 24),
+            Qt.AlignmentFlag.AlignCenter,
+            self._empty_hint,
+        )
+
+    def _paint_overlays(self, painter: QPainter, target: QRect):
+        font = QFont("Segoe UI", 9.5, QFont.Weight.Bold)
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+        tw_pad = 14
+        th = metrics.height() + 7
+
+        for bbox, tag, color_hex in self._boxes:
+            x1 = target.left() + bbox[0] * target.width()
+            y1 = target.top() + bbox[1] * target.height()
+            x2 = target.left() + bbox[2] * target.width()
+            y2 = target.top() + bbox[3] * target.height()
+            bw = max(14.0, x2 - x1)
+            bh = max(14.0, y2 - y1)
+
+            base = QColor(color_hex)
+            soft = QColor(base)
+            soft.setAlpha(190)
+
+            # Subtle full rounded frame
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(soft, 1.6))
+            painter.drawRoundedRect(QRectF(x1, y1, bw, bh), 7, 7)
+
+            # Crisp bright corner brackets
+            arm = max(7.0, min(18.0, bw * 0.24, bh * 0.24))
+            painter.setPen(QPen(base, 2.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            rx2, ry2 = x1 + bw, y1 + bh
+            for pts in (
+                ((x1, y1 + arm), (x1, y1), (x1 + arm, y1)),
+                ((rx2 - arm, y1), (rx2, y1), (rx2, y1 + arm)),
+                ((x1, ry2 - arm), (x1, ry2), (x1 + arm, ry2)),
+                ((rx2 - arm, ry2), (rx2, ry2), (rx2, ry2 - arm)),
+            ):
+                painter.drawPolyline([QPointF(*p) for p in pts])
+
+            # Screen-space pill badge
+            tw = metrics.horizontalAdvance(tag) + tw_pad
+            tx = max(float(target.left() + 4), min(x1, float(target.right() - tw - 4)))
+            ty = y1 - th - 5
+            if ty < target.top() + 4:
+                ty = min(y1 + 5, float(target.bottom() - th - 4))
+
+            pill_rect = QRectF(tx, ty, tw, th)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(base)
+            painter.drawRoundedRect(pill_rect, 5, 5)
+            painter.setPen(QColor("#FFFFFF"))
+            painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, tag)
 
 
 class PersonMatchCard(QFrame):
     def __init__(self, name: str, profile_id: int, score: float, avatar: QPixmap):
         super().__init__()
+        self.profile_id = profile_id
         self.setObjectName("PersonCard")
         row = QHBoxLayout(self)
         row.setContentsMargins(10, 8, 10, 8)
@@ -308,27 +536,35 @@ class PersonMatchCard(QFrame):
         info.setSpacing(4)
         top = QHBoxLayout()
         top.setSpacing(6)
-        name_lbl = QLabel(name)
-        name_lbl.setStyleSheet(f"color: {INK}; font-size: 13px; font-weight: 700;")
-        top.addWidget(name_lbl, 1)
-        score_lbl = QLabel(f"{score:.2f}")
-        score_lbl.setStyleSheet(
+        self.name_lbl = QLabel(name)
+        self.name_lbl.setStyleSheet(f"color: {INK}; font-size: 13px; font-weight: 700;")
+        top.addWidget(self.name_lbl, 1)
+
+        self.score_lbl = QLabel()
+        self.score_lbl.setStyleSheet(
             f"background: {ACCENT_SOFT}; color: {ACCENT}; border-radius: 6px; "
             f"padding: 1px 6px; font-size: 11px; font-weight: 700;"
         )
-        top.addWidget(score_lbl)
+        top.addWidget(self.score_lbl)
         info.addLayout(top)
 
         meta = QLabel(f"Hồ sơ #{profile_id}")
         meta.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
         info.addWidget(meta)
 
-        bar = QProgressBar()
-        bar.setRange(0, 100)
-        bar.setValue(max(5, min(100, int(round(score * 100)))))
-        bar.setTextVisible(False)
-        info.addWidget(bar)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 100)
+        self.bar.setTextVisible(False)
+        info.addWidget(self.bar)
         row.addLayout(info, 1)
+
+        self.update_score(name, score)
+
+    def update_score(self, name: str, score: float):
+        if self.name_lbl.text() != name:
+            self.name_lbl.setText(name)
+        self.score_lbl.setText(f"{score:.2f}")
+        self.bar.setValue(max(5, min(100, int(round(score * 100)))))
 
 
 class AdminAuthDialog(QDialog):
@@ -608,6 +844,7 @@ class AdminPanel(QWidget):
         self.pending = None
         self._last_action = ""
         self._all_profiles = []
+        self._avatar_cache: dict[int, QPixmap] = {}
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -695,6 +932,7 @@ class AdminPanel(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(50)
         hdr = self.table.horizontalHeader()
@@ -744,6 +982,13 @@ class AdminPanel(QWidget):
         self.poll_timer.setInterval(50)
         self.poll_timer.timeout.connect(self._finish_job)
 
+    def _get_avatar(self, profile_id: int) -> QPixmap:
+        if profile_id not in self._avatar_cache:
+            self._avatar_cache[profile_id] = rounded_avatar(
+                self.directory.profile_photo(profile_id), size=38
+            )
+        return self._avatar_cache[profile_id]
+
     def refresh(self, selected_id=None):
         try:
             st = self.directory.stats()
@@ -753,9 +998,11 @@ class AdminPanel(QWidget):
             self._set_buttons()
             return False
 
+        self._avatar_cache.clear()
         size_kb = st["size_bytes"] / 1024
         size_txt = f"{size_kb / 1024:.2f} MB" if size_kb >= 1024 else f"{size_kb:.1f} KB"
         self.db_path_label.setText(f"SQLite: {st['path'].name}")
+        self.db_path_label.setToolTip(str(st["path"]))
         self.stat_users.setText(f"{st['profiles']} người dùng")
         self.stat_samples.setText(f"{st['samples']} mẫu · {st['vector_dim']}d")
         self.stat_size.setText(size_txt)
@@ -774,7 +1021,7 @@ class AdminPanel(QWidget):
         for r, prof in enumerate(rows):
             avatar_lbl = QLabel()
             avatar_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            avatar_lbl.setPixmap(rounded_avatar(self.directory.profile_photo(prof.id), size=38))
+            avatar_lbl.setPixmap(self._get_avatar(prof.id))
             self.table.setCellWidget(r, 0, avatar_lbl)
 
             name_item = QTableWidgetItem(prof.name)
@@ -958,8 +1205,6 @@ class Matmoc(QWidget):
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.live_executor = ThreadPoolExecutor(max_workers=1)
         self.pending = None
-        self.matched_photo = None
-        self.matched_placeholder = "Chưa có kết quả"
         self.source = None
         self.directory = FaceDirectory()
         self.auth = AdminAuth(self.directory.path)
@@ -970,20 +1215,27 @@ class Matmoc(QWidget):
         self.stream_is_camera = False
         self.stream_paused = False
         self.current_frame = None
+        self.video_fps = 30.0
+        self.video_total_frames = 0
+        self._seeking = False
         self.live_future = None
         self.live_result = None
         self._last_probe = 0.0
-        self._live_encoder = None
         self._avatar_cache: dict[int, QPixmap] = {}
-        self._last_roster_key = None
+        self._roster_cards: dict[int, PersonMatchCard] = {}
+        self._roster_order: tuple[int, ...] = ()
+        self._roster_empty_msg: str | None = None
 
         self.setWindowTitle("matmoc · Nhận diện khuôn mặt")
-        self.resize(1240, 760)
-        self.setMinimumSize(900, 580)
+        icon_path = _asset_path("assets/matmoc.ico")
+        if icon_path.is_file():
+            self.setWindowIcon(QIcon(str(icon_path)))
+        self.resize(1260, 780)
+        self.setMinimumSize(940, 600)
         self.setAcceptDrops(True)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(20, 16, 20, 14)
+        root.setContentsMargins(20, 14, 20, 12)
         root.setSpacing(10)
 
         # Clean single-row production header
@@ -1022,10 +1274,12 @@ class Matmoc(QWidget):
         live_actions.setSpacing(8)
         self.video_button = QPushButton("Mở video")
         self.video_button.setObjectName("PrimaryButton")
+        self.video_button.setToolTip("Mở tệp video (Ctrl+Shift+O)")
         self.video_button.clicked.connect(self.choose_video)
         self.camera_button = QPushButton("Camera")
         self.camera_button.clicked.connect(self.start_camera)
         self.open_button = QPushButton("Tra cứu ảnh")
+        self.open_button.setToolTip("Tra cứu ảnh tĩnh (Ctrl+O)")
         self.open_button.clicked.connect(self.choose_image)
         for button in (self.video_button, self.camera_button, self.open_button):
             button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1059,24 +1313,68 @@ class Matmoc(QWidget):
         stage_top.addWidget(self.telemetry_pill)
         stage_top.addStretch(1)
 
+        thresh_lbl = QLabel("Ngưỡng")
+        thresh_lbl.setStyleSheet(f"color: {MUTED}; font-size: 12px; font-weight: 600;")
+        stage_top.addWidget(thresh_lbl)
+
+        self.threshold_spin = QDoubleSpinBox()
+        self.threshold_spin.setRange(0.20, 0.80)
+        self.threshold_spin.setSingleStep(0.05)
+        self.threshold_spin.setDecimals(2)
+        self.threshold_spin.setValue(MATCH_THRESHOLD)
+        self.threshold_spin.setToolTip(
+            "Ngưỡng độ tương đồng cosine ArcFace (0.20–0.80). Cao hơn = khắt khe hơn."
+        )
+        stage_top.addWidget(self.threshold_spin)
+
         self.tiling_checkbox = QCheckBox("Tiling (mặt xa)")
         self.tiling_checkbox.setChecked(False)
-        self.tiling_checkbox.setToolTip("Chia lưới 2×2 có chồng lấn để phát hiện khuôn mặt nhỏ ở xa trên video HD")
+        self.tiling_checkbox.setToolTip(
+            "Chia lưới 2×2 có chồng lấn để phát hiện khuôn mặt nhỏ ở xa trên ảnh/video HD"
+        )
         self.tiling_checkbox.setCursor(Qt.CursorShape.PointingHandCursor)
         stage_top.addWidget(self.tiling_checkbox)
+        left_layout.addLayout(stage_top)
+
+        self.stage = StageViewport()
+        left_layout.addWidget(self.stage, 1)
+
+        # Compact media control bar (auto-visible when video/camera active)
+        self.media_bar = QFrame()
+        self.media_bar.setObjectName("MediaBar")
+        self.media_bar.setVisible(False)
+        media_row = QHBoxLayout(self.media_bar)
+        media_row.setContentsMargins(10, 6, 10, 6)
+        media_row.setSpacing(10)
 
         self.pause_button = QPushButton("Tạm dừng")
         self.pause_button.setObjectName("GhostChip")
         self.pause_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.pause_button.setToolTip("Tạm dừng / Tiếp tục (Space)")
         self.pause_button.clicked.connect(self.toggle_pause)
-        stage_top.addWidget(self.pause_button)
-        left_layout.addLayout(stage_top)
+        media_row.addWidget(self.pause_button)
 
-        self.query_panel = ImagePanel("Chọn Mở video, Camera hoặc kéo thả tệp vào đây", stage=True)
-        left_layout.addWidget(self.query_panel, 1)
+        self.seek_slider = QSlider(Qt.Orientation.Horizontal)
+        self.seek_slider.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.seek_slider.sliderPressed.connect(self._on_seek_pressed)
+        self.seek_slider.sliderMoved.connect(self._on_seek_moved)
+        self.seek_slider.sliderReleased.connect(self._on_seek_released)
+        media_row.addWidget(self.seek_slider, 1)
+
+        self.time_label = QLabel("00:00 / 00:00")
+        self.time_label.setStyleSheet(f"color: {MUTED}; font-size: 11.5px; font-weight: 600;")
+        media_row.addWidget(self.time_label)
+
+        self.stop_button = QPushButton("Dừng")
+        self.stop_button.setObjectName("DangerButton")
+        self.stop_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.stop_button.clicked.connect(self.stop_and_reset)
+        media_row.addWidget(self.stop_button)
+        left_layout.addWidget(self.media_bar)
+
         panels.addWidget(left_card, 7)
 
-        # Right (28%): Live multi-face roster
+        # Right (28%): Live & static multi-face roster
         right_card = QFrame()
         right_card.setObjectName("Card")
         right_card.setMinimumWidth(290)
@@ -1101,18 +1399,8 @@ class Matmoc(QWidget):
         self.roster_layout = QVBoxLayout(self.roster_container)
         self.roster_layout.setContentsMargins(0, 0, 2, 0)
         self.roster_layout.setSpacing(8)
-        self.roster_empty = QLabel("Chưa có khuôn mặt nào khớp hồ sơ.")
-        self.roster_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.roster_empty.setWordWrap(True)
-        self.roster_empty.setStyleSheet(f"color: {MUTED}; padding: 24px 8px;")
-        self.roster_layout.addWidget(self.roster_empty)
-        self.roster_layout.addStretch(1)
         self.roster_scroll.setWidget(self.roster_container)
         right_layout.addWidget(self.roster_scroll, 1)
-
-        self.matched_panel = ImagePanel("Chưa có kết quả")
-        self.matched_panel.setVisible(False)
-        right_layout.addWidget(self.matched_panel, 1)
 
         self.identity_label = QLabel("Sẵn sàng nhận diện")
         self.identity_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1134,7 +1422,9 @@ class Matmoc(QWidget):
         self.stack.addWidget(self.admin_panel)
         root.addWidget(self.stack, 1)
 
-        self.status_label = QLabel("Sẵn sàng · Kéo thả video hoặc ảnh bất kỳ vào cửa sổ để nhận diện.")
+        self.status_label = QLabel(
+            "Sẵn sàng · Kéo thả video hoặc ảnh vào cửa sổ · Ctrl+O (ảnh), Ctrl+Shift+O (video), Space (tạm dừng)."
+        )
         self.status_label.setStyleSheet(f"color: {MUTED}; font-size: 11.5px;")
         self.status_label.setWordWrap(True)
         root.addWidget(self.status_label)
@@ -1147,11 +1437,21 @@ class Matmoc(QWidget):
         self.stream_timer.setInterval(33)
         self.stream_timer.timeout.connect(self.update_stream_frame)
 
-        shortcut = QShortcut(QKeySequence("Ctrl+O"), self)
-        shortcut.activated.connect(self.choose_image)
+        QShortcut(QKeySequence("Ctrl+O"), self).activated.connect(self.choose_image)
+        QShortcut(QKeySequence("Ctrl+Shift+O"), self).activated.connect(self.choose_video)
+        QShortcut(QKeySequence("Space"), self).activated.connect(self._space_toggle)
 
+        self._update_roster([], 0, empty_msg="Chưa có khuôn mặt nào khớp hồ sơ.")
         self.set_buttons()
         self.video_button.setFocus()
+
+    def _space_toggle(self):
+        if self.stack.currentIndex() != 0:
+            return
+        focus = QApplication.focusWidget()
+        if isinstance(focus, (QLineEdit, QDoubleSpinBox)):
+            return
+        self.toggle_pause()
 
     def switch_tab(self, index: int):
         if index == 1 and not self.admin_unlocked:
@@ -1179,69 +1479,98 @@ class Matmoc(QWidget):
 
     def _on_db_changed(self):
         self._avatar_cache.clear()
-        self._last_roster_key = None
+        self._roster_order = ()
+        self._roster_cards.clear()
 
     def set_buttons(self):
         busy = self.pending is not None
         for button in (self.video_button, self.camera_button, self.open_button):
             button.setEnabled(not busy)
-        self.pause_button.setEnabled(not busy and self.capture is not None and not self.stream_is_camera)
+        has_video = not busy and self.capture is not None and not self.stream_is_camera
+        self.pause_button.setEnabled(has_video)
+        self.stop_button.setEnabled(not busy and self.capture is not None)
 
     def toggle_pause(self):
         if self.capture is None or self.stream_is_camera:
             return
         self.stream_paused = not self.stream_paused
         self.pause_button.setText("Tiếp tục" if self.stream_paused else "Tạm dừng")
+        if self.current_frame is not None:
+            self._display_bgr_frame(self.current_frame, smooth=self.stream_paused)
 
     def _get_avatar(self, profile_id: int) -> QPixmap:
         if profile_id not in self._avatar_cache:
             self._avatar_cache[profile_id] = rounded_avatar(self.directory.profile_photo(profile_id))
         return self._avatar_cache[profile_id]
 
-    def _update_roster(self, matched_profiles: list[tuple[float, object]], total_faces: int):
-        key = tuple((p.id, round(s, 2)) for s, p in matched_profiles) + (total_faces,)
-        if key == self._last_roster_key:
-            return
-        self._last_roster_key = key
-
+    def _clear_roster_layout(self):
         while self.roster_layout.count():
             item = self.roster_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
+        self._roster_cards.clear()
+        self._roster_order = ()
+        self._roster_empty_msg = None
 
+    def _update_roster(
+        self,
+        matched_profiles: list[tuple[float, object]],
+        total_faces: int,
+        empty_msg: str | None = None,
+    ):
         self.match_count_pill.setText(f"{len(matched_profiles)} khớp")
         if not matched_profiles:
-            msg = (
+            msg = empty_msg or (
                 "Chưa phát hiện khuôn mặt trong khung hình."
                 if total_faces == 0
                 else f"Phát hiện {total_faces} khuôn mặt nhưng chưa khớp hồ sơ nào."
             )
+            if self._roster_order == () and self._roster_empty_msg == msg:
+                return
+            self._clear_roster_layout()
+            self._roster_empty_msg = msg
             empty = QLabel(msg)
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
             empty.setWordWrap(True)
             empty.setStyleSheet(f"color: {MUTED}; padding: 24px 8px;")
             self.roster_layout.addWidget(empty)
-        else:
+            self.roster_layout.addStretch(1)
+            return
+
+        new_order = tuple(prof.id for _, prof in matched_profiles)
+        if new_order == self._roster_order and all(pid in self._roster_cards for pid in new_order):
             for score, prof in matched_profiles:
-                self.roster_layout.addWidget(
-                    PersonMatchCard(prof.name, prof.id, score, self._get_avatar(prof.id))
-                )
+                self._roster_cards[prof.id].update_score(prof.name, score)
+            return
+
+        self._clear_roster_layout()
+        self._roster_order = new_order
+        for score, prof in matched_profiles:
+            card = PersonMatchCard(prof.name, prof.id, score, self._get_avatar(prof.id))
+            self._roster_cards[prof.id] = card
+            self.roster_layout.addWidget(card)
         self.roster_layout.addStretch(1)
 
     def dragEnterEvent(self, event):
         if self.pending is None and self.stack.currentIndex() == 0 and event.mimeData().hasUrls():
             urls = event.mimeData().urls()
             if urls and urls[0].isLocalFile():
+                self.stage.set_drag_active(True)
                 event.acceptProposedAction()
                 return
         event.ignore()
 
+    def dragLeaveEvent(self, event):
+        self.stage.set_drag_active(False)
+        super().dragLeaveEvent(event)
+
     def dropEvent(self, event):
+        self.stage.set_drag_active(False)
         urls = event.mimeData().urls()
         if urls and urls[0].isLocalFile():
             path = Path(urls[0].toLocalFile())
-            if path.suffix.lower() in {".mp4", ".avi", ".mov", ".mkv"}:
+            if path.suffix.lower() in VIDEO_EXTENSIONS:
                 self.start_video(path)
             else:
                 self.load_image(path)
@@ -1267,10 +1596,29 @@ class Matmoc(QWidget):
             self.capture = None
         self.stream_is_camera = False
         self.stream_paused = False
+        self._seeking = False
+        self.video_total_frames = 0
         self.pause_button.setText("Tạm dừng")
+        self.media_bar.setVisible(False)
         self.current_frame = None
         self.live_result = None
-        self._last_roster_key = None
+        self._roster_order = ()
+        self._roster_empty_msg = None
+
+    def stop_and_reset(self):
+        self.stop_stream()
+        self.source = None
+        self.left_title.setText("Luồng nhận diện")
+        self.telemetry_pill.setText("Sẵn sàng")
+        self.identity_label.setStyleSheet(f"color: {MUTED}; font-size: 12.5px; font-weight: 600;")
+        self.identity_label.setText("Sẵn sàng nhận diện")
+        self.status_label.setStyleSheet(f"color: {MUTED}; font-size: 11.5px;")
+        self.status_label.setText(
+            "Sẵn sàng · Kéo thả video hoặc ảnh vào cửa sổ · Ctrl+O (ảnh), Ctrl+Shift+O (video), Space (tạm dừng)."
+        )
+        self.stage.set_frame(None)
+        self._update_roster([], 0, empty_msg="Chưa có khuôn mặt nào khớp hồ sơ.")
+        self.set_buttons()
 
     def start_video(self, path: Path):
         if self.pending is not None:
@@ -1283,19 +1631,31 @@ class Matmoc(QWidget):
             return
         self.capture = cap
         self.source = path
-        self.matched_photo = None
         self.stream_is_camera = False
-        self.roster_scroll.setVisible(True)
-        self.matched_panel.setVisible(False)
-        self._update_roster([], 0)
+
+        raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        self.video_fps = raw_fps if 5.0 <= raw_fps <= 120.0 else 30.0
+        play_fps = max(15.0, min(60.0, self.video_fps))
+        self.stream_timer.setInterval(max(16, int(round(1000.0 / play_fps))))
+        self.video_total_frames = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
+
+        self.media_bar.setVisible(True)
+        self.pause_button.setVisible(True)
+        self.seek_slider.setVisible(self.video_total_frames > 0)
+        self.seek_slider.setRange(0, max(0, self.video_total_frames - 1))
+        self.seek_slider.setValue(0)
+        total_sec = self.video_total_frames / self.video_fps if self.video_total_frames else 0.0
+        self.time_label.setText(f"00:00 / {_format_time(total_sec)}")
+
         vw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         vh = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         self.left_title.setText(f"Video · {path.name}")
-        self.telemetry_pill.setText(f"{vw}×{vh} · Đang quét")
+        self.telemetry_pill.setText(f"{vw}×{vh} · Đang nạp model AI…")
         self.identity_label.setStyleSheet(f"color: {MUTED}; font-size: 12.5px; font-weight: 600;")
         self.identity_label.setText("Đang quét khung hình…")
         self.status_label.setStyleSheet(f"color: {MUTED}; font-size: 11.5px;")
-        self.status_label.setText(f"Đang phát {path.name} (lặp vòng tự động).")
+        self.status_label.setText(f"Đang phát {path.name} ({self.video_fps:.0f} fps, lặp vòng tự động).")
+        self._update_roster([], 0, empty_msg="Đang quét khuôn mặt…")
         self.set_buttons()
         self.stream_timer.start()
 
@@ -1313,34 +1673,69 @@ class Matmoc(QWidget):
             return
         self.capture = cap
         self.source = Path("camera-live.png")
-        self.matched_photo = None
         self.stream_is_camera = True
-        self.roster_scroll.setVisible(True)
-        self.matched_panel.setVisible(False)
-        self._update_roster([], 0)
+        self.stream_timer.setInterval(33)
+
+        self.media_bar.setVisible(True)
+        self.pause_button.setVisible(False)
+        self.seek_slider.setVisible(False)
+        self.time_label.setText("Trực tiếp")
+
         self.left_title.setText("Camera trực tiếp")
-        self.telemetry_pill.setText("Live · Đang quét")
+        self.telemetry_pill.setText("Live · Đang nạp model AI…")
         self.identity_label.setStyleSheet(f"color: {MUTED}; font-size: 12.5px; font-weight: 600;")
         self.identity_label.setText("Đang chờ khuôn mặt…")
         self.status_label.setStyleSheet(f"color: {MUTED}; font-size: 11.5px;")
         self.status_label.setText("Camera đang chạy thời gian thực.")
+        self._update_roster([], 0, empty_msg="Đang chờ khuôn mặt…")
         self.set_buttons()
         self.stream_timer.start()
 
-    def _recognize_frame(self, rgb, use_tiling=False):
-        if self._live_encoder is None:
-            self._live_encoder = FaceEncoder()
-        h, w = rgb.shape[:2]
-        detected = self._live_encoder.detect_and_encode(rgb, use_tiling=use_tiling)
-        if not detected:
-            return [], [], 0, MUTED, "Chưa phát hiện khuôn mặt"
+    def _on_seek_pressed(self):
+        self._seeking = True
 
-        matches = self.directory.search_many([vec for _, vec in detected])
+    def _on_seek_moved(self, frame_idx: int):
+        if self.video_fps > 0 and self.video_total_frames > 0:
+            cur_s = frame_idx / self.video_fps
+            tot_s = self.video_total_frames / self.video_fps
+            self.time_label.setText(f"{_format_time(cur_s)} / {_format_time(tot_s)}")
+
+    def _on_seek_released(self):
+        self._seeking = False
+        if self.capture is None or self.stream_is_camera:
+            return
+        target_frame = self.seek_slider.value()
+        self.capture.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
+        ok, frame = self.capture.read()
+        if ok and frame is not None:
+            self.current_frame = frame
+            self._last_probe = 0.0
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            if self.live_future is None:
+                use_tiling = self.tiling_checkbox.isChecked()
+                threshold = float(self.threshold_spin.value())
+                self.live_future = self.live_executor.submit(
+                    self._recognize_frame, rgb.copy(), use_tiling, threshold
+                )
+            self._display_bgr_frame(frame, smooth=self.stream_paused)
+
+    def _match_detections(self, detected, width: int, height: int, threshold: float, elapsed_ms: int):
+        if not detected:
+            return [], [], 0, MUTED, "Chưa phát hiện khuôn mặt", elapsed_ms
+
+        matches = self.directory.search_many(
+            [vec for _, vec in detected], threshold=threshold
+        )
         boxes = []
         best_by_profile = {}
         for (face, _), match in zip(detected, matches):
             x1, y1, x2, y2 = face.bbox
-            norm_bbox = (max(0.0, x1 / w), max(0.0, y1 / h), min(1.0, x2 / w), min(1.0, y2 / h))
+            norm_bbox = (
+                max(0.0, x1 / width),
+                max(0.0, y1 / height),
+                min(1.0, x2 / width),
+                min(1.0, y2 / height),
+            )
             if match.status == "empty":
                 boxes.append((norm_bbox, "Chưa có hồ sơ", MUTED))
             elif match.status == "unknown":
@@ -1359,9 +1754,10 @@ class Matmoc(QWidget):
                 len(detected),
                 ACCENT,
                 f"Khớp {len(matched_profiles)}/{len(detected)} khuôn mặt",
+                elapsed_ms,
             )
         if matches[0].status == "empty":
-            return boxes, [], len(detected), MUTED, "Chưa có hồ sơ trong cơ sở dữ liệu."
+            return boxes, [], len(detected), MUTED, "Chưa có hồ sơ trong cơ sở dữ liệu.", elapsed_ms
         best_unknown = max(m.score for m in matches if m.score is not None)
         return (
             boxes,
@@ -1369,11 +1765,50 @@ class Matmoc(QWidget):
             len(detected),
             ERROR,
             f"Phát hiện {len(detected)} mặt · Không khớp (cao nhất {best_unknown:.3f})",
+            elapsed_ms,
         )
 
+    def _recognize_frame(self, rgb, use_tiling: bool = False, threshold: float = MATCH_THRESHOLD):
+        t0 = monotonic()
+        encoder = self.directory.get_encoder()
+        h, w = rgb.shape[:2]
+        detected = encoder.detect_and_encode(rgb, use_tiling=use_tiling)
+        elapsed_ms = int(round((monotonic() - t0) * 1000))
+        return self._match_detections(detected, w, h, threshold, elapsed_ms)
+
+    def _display_bgr_frame(self, frame, *, smooth: bool, rgb=None):
+        if rgb is None:
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        height, width, channels = rgb.shape
+        qimage = QImage(rgb.data, width, height, width * channels, QImage.Format.Format_RGB888)
+        pixmap = QPixmap.fromImage(qimage)
+        boxes = self.live_result[0] if self.live_result else None
+        self.stage.set_frame(pixmap, boxes=boxes, smooth=smooth)
+
     def update_stream_frame(self):
-        if self.capture is None or self.stream_paused:
+        if self.capture is None:
             return
+
+        if self.live_future is not None and self.live_future.done():
+            try:
+                self.live_result = self.live_future.result()
+            except Exception:
+                self.live_result = ([], [], 0, MUTED, "Chưa nhận diện được", 0)
+            self.live_future = None
+            _, matched_profiles, total_faces, color, identity_text, elapsed_ms = self.live_result
+            self.identity_label.setStyleSheet(f"color: {color}; font-size: 12.5px; font-weight: 600;")
+            self.identity_label.setText(identity_text)
+            mode_tag = "Tiling ON" if self.tiling_checkbox.isChecked() else "1× HD"
+            self.telemetry_pill.setText(
+                f"{total_faces} mặt · {len(matched_profiles)} khớp · {elapsed_ms} ms · {mode_tag}"
+            )
+            self._update_roster(matched_profiles, total_faces)
+            if self.stream_paused and self.current_frame is not None:
+                self._display_bgr_frame(self.current_frame, smooth=True)
+
+        if self.stream_paused or self._seeking:
+            return
+
         ok, frame = self.capture.read()
         if (not ok or frame is None) and not self.stream_is_camera:
             self.capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
@@ -1382,55 +1817,31 @@ class Matmoc(QWidget):
             return
         if self.stream_is_camera:
             frame = cv2.flip(frame, 1)
+
         first_frame = self.current_frame is None
         self.current_frame = frame
         if first_frame:
             self.set_buttons()
 
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        if self.live_future is not None and self.live_future.done():
-            try:
-                self.live_result = self.live_future.result()
-            except Exception:
-                self.live_result = ([], [], 0, MUTED, "Chưa nhận diện được")
-            self.live_future = None
-            _, matched_profiles, total_faces, color, identity_text = self.live_result
-            self.identity_label.setStyleSheet(f"color: {color}; font-size: 12.5px; font-weight: 600;")
-            self.identity_label.setText(identity_text)
-            mode_tag = "Tiling ON" if self.tiling_checkbox.isChecked() else "1× HD"
-            self.telemetry_pill.setText(f"{total_faces} mặt · {len(matched_profiles)} khớp · {mode_tag}")
-            self._update_roster(matched_profiles, total_faces)
+        if not self.stream_is_camera and self.video_total_frames > 0:
+            pos = max(0, min(self.video_total_frames - 1, int(self.capture.get(cv2.CAP_PROP_POS_FRAMES)) - 1))
+            self.seek_slider.blockSignals(True)
+            self.seek_slider.setValue(pos)
+            self.seek_slider.blockSignals(False)
+            self.time_label.setText(
+                f"{_format_time(pos / self.video_fps)} / {_format_time(self.video_total_frames / self.video_fps)}"
+            )
 
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         if self.live_future is None and monotonic() - self._last_probe >= 0.25:
             self._last_probe = monotonic()
             use_tiling = self.tiling_checkbox.isChecked()
-            self.live_future = self.live_executor.submit(self._recognize_frame, rgb.copy(), use_tiling)
+            threshold = float(self.threshold_spin.value())
+            self.live_future = self.live_executor.submit(
+                self._recognize_frame, rgb.copy(), use_tiling, threshold
+            )
 
-        height, width, channels = rgb.shape
-        qimage = QImage(rgb.data, width, height, width * channels, QImage.Format.Format_RGB888)
-        pixmap = QPixmap.fromImage(qimage.copy())
-        if self.live_result and self.live_result[0]:
-            pw, ph = pixmap.width(), pixmap.height()
-            painter = QPainter(pixmap)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setFont(QFont("Segoe UI", max(10, pw // 55), QFont.Weight.Bold))
-            metrics = painter.fontMetrics()
-            pen_width = max(2, pw // 280)
-            for bbox, tag, color_hex in self.live_result[0]:
-                x1, y1 = int(bbox[0] * pw), int(bbox[1] * ph)
-                x2, y2 = int(bbox[2] * pw), int(bbox[3] * ph)
-                color = QColor(color_hex)
-                painter.setPen(QPen(color, pen_width))
-                painter.drawRoundedRect(x1, y1, max(10, x2 - x1), max(10, y2 - y1), 6, 6)
-                tw = metrics.horizontalAdvance(tag) + 14
-                th = metrics.height() + 6
-                tx = min(x1, max(4, pw - tw - 4))
-                ty = max(4, y1 - th - 4)
-                painter.fillRect(tx, ty, tw, th, color)
-                painter.setPen(QColor("#FFFFFF"))
-                painter.drawText(tx + 7, ty + th - 5, tag)
-            painter.end()
-        self.query_panel.set_pixmap(pixmap, placeholder="Đang tải khung hình…")
+        self._display_bgr_frame(frame, smooth=False, rgb=rgb)
 
     def load_image(self, path: Path):
         if self.pending is not None:
@@ -1438,42 +1849,35 @@ class Matmoc(QWidget):
         self.stop_stream()
         self.source = Path(path)
         self.left_title.setText(f"Tra cứu ảnh · {self.source.name}")
-        self.matched_photo = None
-        self.matched_placeholder = "Đang đối chiếu…"
-        self.roster_scroll.setVisible(False)
-        self.matched_panel.setVisible(True)
-        self.match_count_pill.setText("Ảnh tĩnh")
-        self.telemetry_pill.setText(self.source.name)
-        self.identity_label.setStyleSheet(f"color: {MUTED}; font-size: 13px; font-weight: 700;")
+        self.telemetry_pill.setText(f"{self.source.name} · Đang phân tích…")
+        self.identity_label.setStyleSheet(f"color: {MUTED}; font-size: 12.5px; font-weight: 700;")
         self.identity_label.setText("Đang phân tích khuôn mặt…")
-        self.query_panel.set_image(None, placeholder="Đang xử lý ảnh…")
-        self.matched_panel.set_image(None, placeholder="Đang đối chiếu…")
-        self.pending = self.executor.submit(self._analyze_image, self.source)
+        self._update_roster([], 0, empty_msg="Đang phân tích ảnh…")
+        self.stage.set_frame(
+            None,
+            empty_title="Đang phân tích ảnh…",
+            empty_hint=self.source.name,
+        )
+        use_tiling = self.tiling_checkbox.isChecked()
+        threshold = float(self.threshold_spin.value())
+        self.pending = self.executor.submit(self._analyze_image, self.source, use_tiling, threshold)
         self.set_buttons()
         self.poll_timer.start()
 
-    def _analyze_image(self, path: Path):
+    def _analyze_image(self, path: Path, use_tiling: bool, threshold: float):
         data = read_photo_path(path)
-        [(photo, vector, _)] = self.directory.encode([(path.name, data)])
-        match = self.directory.search(vector)
-        if match.status == "empty":
-            return photo, None, "Chưa có hồ sơ", "Chưa có hồ sơ trong cơ sở dữ liệu.", MUTED
-        if match.status == "unknown":
-            return (
-                photo,
-                None,
-                "Không tìm thấy người phù hợp",
-                f"Không khớp hồ sơ · Điểm {match.score:.3f}",
-                ERROR,
-            )
-        ref_photo = self.directory.profile_photo(match.profile.id)
-        return (
-            photo,
-            ref_photo,
-            "Không có ảnh mẫu" if ref_photo is None else "",
-            f"{match.profile.name} · Hồ sơ #{match.profile.id} · Điểm {match.score:.3f}",
-            ACCENT,
-        )
+        try:
+            photo = load_photo(io.BytesIO(data))
+        except (OSError, Image.DecompressionBombError) as error:
+            raise ValueError(f"{path.name} · Không đọc được ảnh.") from error
+
+        rgb = np.asarray(photo)
+        t0 = monotonic()
+        encoder = self.directory.get_encoder()
+        detected = encoder.detect_and_encode(rgb, use_tiling=use_tiling, score_thresh=0.45)
+        elapsed_ms = int(round((monotonic() - t0) * 1000))
+        res = self._match_detections(detected, photo.width, photo.height, threshold, elapsed_ms)
+        return photo, res
 
     def finish(self):
         if self.pending is None or not self.pending.done():
@@ -1481,24 +1885,35 @@ class Matmoc(QWidget):
         self.poll_timer.stop()
         future, self.pending = self.pending, None
         try:
-            query_photo, ref_photo, placeholder, identity, color = future.result()
+            photo, res = future.result()
         except ValueError as error:
             self.show_error(str(error))
         except Exception:
             self.show_error("Không đọc được ảnh hoặc model. Hãy kiểm tra tệp rồi thử lại.")
         else:
-            self.query_panel.set_image(query_photo, placeholder="Chưa có ảnh")
-            self.matched_panel.set_image(ref_photo, placeholder=placeholder or "Chưa có ảnh")
-            self.identity_label.setStyleSheet(f"color: {color}; font-size: 13px; font-weight: 700;")
+            boxes, matched_profiles, total_faces, color, identity, elapsed_ms = res
+            self.stage.set_image(photo, boxes=boxes)
+            mode_tag = "Tiling ON" if self.tiling_checkbox.isChecked() else "1× HD"
+            self.telemetry_pill.setText(
+                f"{total_faces} mặt · {len(matched_profiles)} khớp · {elapsed_ms} ms · {mode_tag}"
+            )
+            self.identity_label.setStyleSheet(f"color: {color}; font-size: 12.5px; font-weight: 700;")
             self.identity_label.setText(identity)
+            self._update_roster(matched_profiles, total_faces)
             self.status_label.setStyleSheet(f"color: {MUTED}; font-size: 11.5px;")
-            self.status_label.setText(f"Đã tra cứu {self.source.name}.")
+            self.status_label.setText(f"Đã tra cứu {self.source.name} ({total_faces} khuôn mặt).")
         self.set_buttons()
 
     def show_error(self, message):
-        self.matched_panel.set_image(None, placeholder="Không thể phân tích")
-        self.identity_label.setStyleSheet(f"color: {ERROR}; font-size: 13px; font-weight: 700;")
+        self.stage.set_frame(
+            None,
+            empty_title="Không thể xử lý tệp",
+            empty_hint=message,
+        )
+        self.telemetry_pill.setText("Lỗi")
+        self.identity_label.setStyleSheet(f"color: {ERROR}; font-size: 12.5px; font-weight: 700;")
         self.identity_label.setText("Lỗi xử lý")
+        self._update_roster([], 0, empty_msg=message)
         self.status_label.setStyleSheet(f"color: {ERROR}; font-size: 11.5px;")
         self.status_label.setText(message)
 
@@ -1510,13 +1925,45 @@ class Matmoc(QWidget):
         super().closeEvent(event)
 
 
+def run_self_test(report_path: Path) -> int:
+    from recognition import DET_MODEL, REC_MODEL
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setStyleSheet(STYLESHEET)
+    window = Matmoc()
+    encoder = window.directory.get_encoder()
+    dummy = np.zeros((128, 128, 3), dtype=np.uint8)
+    _ = encoder.detect_and_encode(dummy, use_tiling=False)
+    st = window.directory.stats()
+    payload = {
+        "status": "OK",
+        "frozen": bool(getattr(sys, "frozen", False)),
+        "db_path": str(st["path"]),
+        "det_model": str(DET_MODEL),
+        "rec_model": str(REC_MODEL),
+        "profiles": st["profiles"],
+        "samples": st["samples"],
+    }
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    window.close()
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path, help="Analyze a static portrait on startup")
     parser.add_argument("--video", type=Path, help="Start live recognition on a specific video file")
+    parser.add_argument("--self-test", type=Path, help="Run headless verification and write report")
     args = parser.parse_args()
 
+    if args.self_test:
+        sys.exit(run_self_test(args.self_test))
+
     app = QApplication.instance() or QApplication(sys.argv)
+    icon_path = _asset_path("assets/matmoc.ico")
+    if icon_path.is_file():
+        app.setWindowIcon(QIcon(str(icon_path)))
     app.setStyleSheet(STYLESHEET)
     window = Matmoc()
     window.show()

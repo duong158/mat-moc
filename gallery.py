@@ -6,6 +6,7 @@ import io
 import os
 from pathlib import Path
 import sqlite3
+import sys
 from threading import Lock
 from typing import Literal
 import unicodedata
@@ -78,13 +79,44 @@ def find_match(vector, samples, threshold=MATCH_THRESHOLD):
     return Match("matched", score, samples[best][0])
 
 
+def _is_dir_writable(directory: Path) -> bool:
+    try:
+        probe = directory / f".matmoc_write_test_{os.getpid()}"
+        probe.write_bytes(b"")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def _default_db_path() -> Path:
+    env_db = os.environ.get("MATMOC_DB")
+    if env_db:
+        return Path(env_db)
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        candidate = exe_dir / "face_profiles.sqlite3"
+        if candidate.exists():
+            if os.access(candidate, os.W_OK) and _is_dir_writable(exe_dir):
+                return candidate
+        elif _is_dir_writable(exe_dir):
+            return candidate
+        local_app = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Matmoc"
+        local_app.mkdir(parents=True, exist_ok=True)
+        return local_app / "face_profiles.sqlite3"
+    return Path(__file__).resolve().parent / "face_profiles.sqlite3"
+
+
 class FaceDirectory:
     def __init__(self, path=None):
-        self.path = path or os.environ.get("MATMOC_DB") or Path(__file__).with_name(
-            "face_profiles.sqlite3"
-        )
+        self.path = Path(path) if path else _default_db_path()
         self.encoder = None
         self.encoder_lock = Lock()
+        self._cache_lock = Lock()
+        self._cache_sig = None
+        self._cached_profiles: list[Profile] = []
+        self._cached_matrix: np.ndarray | None = None
+        self._version = 0
         with closing(self.connect()) as db, db:
             db.execute("PRAGMA journal_mode = WAL")
             existing_cols = {row[1] for row in db.execute("PRAGMA table_info(face_samples)")}
@@ -116,38 +148,104 @@ class FaceDirectory:
                 GROUP BY p.id ORDER BY p.name COLLATE NOCASE, p.id""").fetchall()
         return [Profile(*row) for row in rows]
 
-    def encode(self, photos):
+    def get_encoder(self) -> FaceEncoder:
+        with self.encoder_lock:
+            if self.encoder is None:
+                self.encoder = FaceEncoder()
+            return self.encoder
+
+    def encode(self, photos, *, with_landmarks: bool = False):
         if not 1 <= len(photos) <= MAX_BATCH:
             raise ValueError(f"Chọn từ 1 đến {MAX_BATCH} ảnh.")
         with self.encoder_lock:
             if self.encoder is None:
                 self.encoder = FaceEncoder()
-            with create_landmarker() as detector:
-                for filename, data in photos:
-                    try:
-                        if len(data) > MAX_PHOTO_BYTES:
-                            raise ValueError("Mỗi ảnh tối đa 10 MB.")
-                        photo = load_photo(io.BytesIO(data))
-                        vector, landmarks = self.encoder.encode_photo(photo, detector)
-                    except (OSError, Image.DecompressionBombError) as error:
-                        raise ValueError(f"{filename} · Không đọc được ảnh.") from error
-                    except ValueError as error:
-                        raise ValueError(f"{filename} · {error}") from error
-                    yield photo, vector, landmarks
+            if with_landmarks:
+                with create_landmarker() as detector:
+                    yield from self._encode_batch(photos, detector)
+            else:
+                yield from self._encode_batch(photos, None)
+
+    def _encode_batch(self, photos, detector):
+        for filename, data in photos:
+            try:
+                if len(data) > MAX_PHOTO_BYTES:
+                    raise ValueError("Mỗi ảnh tối đa 10 MB.")
+                photo = load_photo(io.BytesIO(data))
+                vector, landmarks = self.encoder.encode_photo(photo, detector)
+            except (OSError, Image.DecompressionBombError) as error:
+                raise ValueError(f"{filename} · Không đọc được ảnh.") from error
+            except ValueError as error:
+                raise ValueError(f"{filename} · {error}") from error
+            yield photo, vector, landmarks
+
+    def _db_signature(self):
+        db_path = Path(self.path)
+        wal_path = Path(f"{db_path}-wal")
+        sig = [self._version]
+        for target in (db_path, wal_path):
+            try:
+                st = target.stat()
+                sig.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                sig.append(None)
+        return tuple(sig)
+
+    def _load_matrix(self):
+        with self._cache_lock:
+            sig = self._db_signature()
+            if sig == self._cache_sig:
+                return self._cached_profiles, self._cached_matrix
+            with closing(self.connect()) as db:
+                rows = db.execute("""SELECT p.id, p.name, COUNT(*) OVER (PARTITION BY p.id),
+                    s.embedding FROM face_samples s JOIN profiles p ON p.id = s.profile_id
+                    ORDER BY p.id, s.photo_hash""").fetchall()
+            if rows:
+                profiles = [Profile(*row[:3]) for row in rows]
+                matrix = np.stack([np.frombuffer(row[3], dtype=VECTOR_TYPE) for row in rows])
+            else:
+                profiles = []
+                matrix = None
+            self._cached_profiles = profiles
+            self._cached_matrix = matrix
+            self._cache_sig = self._db_signature()
+            return profiles, matrix
 
     def _load_samples(self):
-        with closing(self.connect()) as db:
-            rows = db.execute("""SELECT p.id, p.name, COUNT(*) OVER (PARTITION BY p.id),
-                s.embedding FROM face_samples s JOIN profiles p ON p.id = s.profile_id
-                ORDER BY p.id, s.photo_hash""").fetchall()
-        return [(Profile(*row[:3]), np.frombuffer(row[3], dtype=VECTOR_TYPE)) for row in rows]
+        profiles, matrix = self._load_matrix()
+        if matrix is None:
+            return []
+        return list(zip(profiles, matrix))
 
-    def search(self, vector):
-        return find_match(vector, self._load_samples())
+    def search(self, vector, threshold=MATCH_THRESHOLD):
+        profiles, matrix = self._load_matrix()
+        if matrix is None:
+            return Match("empty")
+        vec = np.asarray(vector, dtype=np.float32)
+        scores = np.clip(matrix @ vec, -1.0, 1.0)
+        best = int(scores.argmax())
+        score = float(scores[best])
+        if score < threshold:
+            return Match("unknown", score)
+        return Match("matched", score, profiles[best])
 
-    def search_many(self, vectors):
-        samples = self._load_samples()
-        return [find_match(vector, samples) for vector in vectors]
+    def search_many(self, vectors, threshold=MATCH_THRESHOLD):
+        if not vectors:
+            return []
+        profiles, matrix = self._load_matrix()
+        if matrix is None:
+            return [Match("empty") for _ in vectors]
+        queries = np.stack([np.asarray(v, dtype=np.float32) for v in vectors])
+        scores_mat = np.clip(queries @ matrix.T, -1.0, 1.0)
+        best_indices = scores_mat.argmax(axis=1)
+        results = []
+        for row_idx, best in enumerate(best_indices):
+            score = float(scores_mat[row_idx, int(best)])
+            if score < threshold:
+                results.append(Match("unknown", score))
+            else:
+                results.append(Match("matched", score, profiles[int(best)]))
+        return results
 
     def profile_photo(self, profile_id):
         with closing(self.connect()) as db:
@@ -191,6 +289,7 @@ class FaceDirectory:
                     (digest, profile_id, vector, thumbnail))
                 if not inserted.rowcount:
                     raise PhotoAlreadySaved(f"{filename} · Ảnh này đã có trong hồ sơ.")
+            self._version += 1
             return self._get_profile(db, profile_id)
 
     def _get_profile(self, db, profile_id):
@@ -204,6 +303,7 @@ class FaceDirectory:
     def rename(self, profile_id, name):
         with closing(self.connect()) as db, db:
             db.execute("UPDATE profiles SET name = ? WHERE id = ?", (normalize_name(name), profile_id))
+            self._version += 1
             return self._get_profile(db, profile_id)
 
     def delete(self, profile_id):
@@ -211,6 +311,7 @@ class FaceDirectory:
             deleted = db.execute("DELETE FROM profiles WHERE id = ?", (profile_id,))
             if not deleted.rowcount:
                 raise ProfileNotFound("Hồ sơ không còn tồn tại.")
+            self._version += 1
 
     def profile_samples(self, profile_id):
         with closing(self.connect()) as db:
@@ -232,6 +333,7 @@ class FaceDirectory:
             )
             if not deleted.rowcount:
                 raise ProfileNotFound("Mẫu ảnh không còn tồn tại.")
+            self._version += 1
 
     def stats(self):
         db_path = Path(self.path)
