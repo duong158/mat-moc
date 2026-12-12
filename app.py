@@ -1,5 +1,6 @@
 """Closed-set recognition of cropped portraits from the Cambridge ORL dataset."""
 import argparse
+from contextlib import closing
 import hashlib
 import io
 from pathlib import Path
@@ -39,7 +40,7 @@ def prepare(archive):
 def load_recognizer():
     from recognition import Recognizer
 
-    with sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True)) as db:
         samples = db.execute(
             "SELECT person, pgm FROM samples WHERE split='gallery' ORDER BY person, shot"
         ).fetchall()
@@ -47,8 +48,7 @@ def load_recognizer():
 
 
 def evaluate_search():
-    from contextlib import closing
-    from face_mesh import FaceDetectionError, create_landmarker
+    from face_mesh import FaceDetectionError
     from gallery import MATCH_THRESHOLD, Profile, find_match
     from recognition import FaceEncoder
 
@@ -58,16 +58,15 @@ def evaluate_search():
             WHERE split = 'test' OR person <= 20 ORDER BY split, person, shot""").fetchall()
     encoder = FaceEncoder()
     samples, queries = [], []
-    with create_landmarker() as detector:
-        for person, split, raw in rows:
-            try:
-                vector = encoder.embedding(io.BytesIO(raw), detector)
-            except FaceDetectionError:
-                vector = None
-            if split == "test":
-                queries.append((person, vector))
-            elif vector is not None:
-                samples.append((Profile(person, f"s{person}", 0), vector))
+    for person, split, raw in rows:
+        try:
+            vector = encoder.embedding(io.BytesIO(raw))
+        except FaceDetectionError:
+            vector = None
+        if split == "test":
+            queries.append((person, vector))
+        elif vector is not None:
+            samples.append((Profile(person, f"s{person}", 0), vector))
 
     if {profile.id for profile, _ in samples} != set(range(1, 21)):
         raise ValueError("Không đủ mẫu hợp lệ để đánh giá 20 danh tính đăng ký.")
@@ -103,7 +102,6 @@ def evaluate_search():
 
 
 def seed_demo(directory=None):
-    from contextlib import closing
     from PIL import Image
     from gallery import FaceDirectory, PhotoAlreadySaved
 
@@ -159,25 +157,23 @@ def main():
         added = seed_demo()
         print(f"Da nap {added} ho so mau vao co so du lieu va anh thu trong examples/.")
         return
-    from face_mesh import FaceDetectionError, create_landmarker
+    from face_mesh import FaceDetectionError
 
     classifier = load_recognizer()
     if args.command == "predict":
-        with create_landmarker() as detector:
-            print(f"Nhan dien: s{classifier.predict(args.image, detector)}")
+        print(f"Nhan dien: s{classifier.predict(args.image)}")
         return
 
-    with sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True)) as db:
         tests = db.execute("SELECT person, pgm FROM samples WHERE split='test'").fetchall()
     if not tests:
         parser.error("SQLite không có ảnh kiểm thử.")
     correct, no_face = 0, 0
-    with create_landmarker() as detector:
-        for person, raw in tests:
-            try:
-                correct += classifier.predict(io.BytesIO(raw), detector) == person
-            except FaceDetectionError:
-                no_face += 1
+    for person, raw in tests:
+        try:
+            correct += classifier.predict(io.BytesIO(raw)) == person
+        except FaceDetectionError:
+            no_face += 1
     print(f"Anh huan luyen hop le: {classifier.training_count}")
     print(f"Anh kiem thu khong co dung mot mat: {no_face}")
     print(f"Dung {correct}/{len(tests)} ({correct / len(tests):.2%})")

@@ -13,18 +13,6 @@ import onnxruntime as ort
 from face_mesh import FaceDetectionError, detect_landmarks, load_photo
 
 
-def _bundle_root() -> Path:
-    if getattr(sys, "frozen", False):
-        exe_dir = Path(sys.executable).resolve().parent
-        if (exe_dir / "models").is_dir():
-            return exe_dir
-        meipass = getattr(sys, "_MEIPASS", None)
-        if meipass:
-            return Path(meipass)
-        return exe_dir
-    return Path(__file__).resolve().parent
-
-
 def _resolve_model(filename: str) -> Path:
     if getattr(sys, "frozen", False):
         exe_candidate = Path(sys.executable).resolve().parent / "models" / filename
@@ -38,7 +26,6 @@ def _resolve_model(filename: str) -> Path:
     return Path(__file__).resolve().parent / "models" / filename
 
 
-MODELS_DIR = _bundle_root() / "models"
 DET_MODEL = _resolve_model("det_10g.onnx")
 REC_MODEL = _resolve_model("w600k_r50.onnx")
 
@@ -47,6 +34,7 @@ def _ort_session(model_path: Path) -> ort.InferenceSession:
     opts = ort.SessionOptions()
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     opts.intra_op_num_threads = max(1, min(4, (os.cpu_count() or 4) // 2))
+    opts.log_severity_level = 3
     return ort.InferenceSession(str(model_path), sess_options=opts, providers=["CPUExecutionProvider"])
 
 ARCFACE_DST = np.array(
@@ -68,7 +56,9 @@ class DetectedFace:
     kps: np.ndarray  # shape (5, 2)
 
 
-def _nms(dets: list[DetectedFace], iou_thresh: float = 0.4) -> list[DetectedFace]:
+def _nms(
+    dets: list[DetectedFace], iou_thresh: float = 0.4, contain_thresh: float = 0.75
+) -> list[DetectedFace]:
     if len(dets) <= 1:
         return dets
     dets = sorted(dets, key=lambda d: d.score, reverse=True)
@@ -89,8 +79,34 @@ def _nms(dets: list[DetectedFace], iou_thresh: float = 0.4) -> list[DetectedFace
         yy2 = np.minimum(y2[i], y2[rest])
         inter = np.maximum(0.0, xx2 - xx1 + 1.0) * np.maximum(0.0, yy2 - yy1 + 1.0)
         iou = inter / (areas[i] + areas[rest] - inter + 1e-6)
-        order = rest[iou <= iou_thresh]
+        contain = inter / (np.minimum(areas[i], areas[rest]) + 1e-6)
+        order = rest[(iou <= iou_thresh) & (contain <= contain_thresh)]
     return keep
+
+
+def _similarity_transform(src: np.ndarray, dst: np.ndarray) -> np.ndarray | None:
+    """Closed-form 2D Umeyama similarity transform mapping 5 source landmarks to dst."""
+    src_f = np.asarray(src, dtype=np.float64)
+    dst_f = np.asarray(dst, dtype=np.float64)
+    src_mean = src_f.mean(axis=0)
+    dst_mean = dst_f.mean(axis=0)
+    src_c = src_f - src_mean
+    dst_c = dst_f - dst_mean
+    var = float((src_c ** 2).sum() / src_f.shape[0])
+    if var <= 1e-12:
+        return None
+    cov = (dst_c.T @ src_c) / src_f.shape[0]
+    u, s, vt = np.linalg.svd(cov)
+    d = np.ones(2, dtype=np.float64)
+    if np.linalg.det(cov) < 0:
+        d[1] = -1.0
+    r = u @ np.diag(d) @ vt
+    scale = float((s * d).sum() / var)
+    t = dst_mean - scale * (r @ src_mean)
+    mat = np.zeros((2, 3), dtype=np.float32)
+    mat[:, :2] = scale * r
+    mat[:, 2] = t
+    return mat
 
 
 class SCRFDDetector:
@@ -126,8 +142,14 @@ class SCRFDDetector:
         canvas = np.zeros((self.INPUT_SIZE, self.INPUT_SIZE, 3), dtype=np.uint8)
         canvas[:new_h, :new_w] = resized
 
-        blob = (canvas.astype(np.float32) - 127.5) / 128.0
-        blob = np.transpose(blob, (2, 0, 1))[None, ...]
+        blob = cv2.dnn.blobFromImage(
+            canvas,
+            1.0 / 128.0,
+            (self.INPUT_SIZE, self.INPUT_SIZE),
+            (127.5, 127.5, 127.5),
+            swapRB=False,
+            crop=False,
+        )
         outputs = self.session.run(None, {self.input_name: blob})
 
         fmc = len(self.STRIDES)
@@ -189,10 +211,18 @@ class SCRFDDetector:
             tile_h = int(round(h * 0.6))
             xs = (0, max(0, w - tile_w))
             ys = (0, max(0, h - tile_h))
+            margin = 2.0
             for ty in ys:
                 for tx in xs:
                     tile = rgb[ty : ty + tile_h, tx : tx + tile_w]
                     for d in self._detect_single(tile, score_thresh=score_thresh, iou_thresh=iou_thresh):
+                        if (
+                            (tx > 0 and d.bbox[0] < margin)
+                            or (tx + tile_w < w and d.bbox[2] > tile_w - margin)
+                            or (ty > 0 and d.bbox[1] < margin)
+                            or (ty + tile_h < h and d.bbox[3] > tile_h - margin)
+                        ):
+                            continue
                         all_dets.append(
                             DetectedFace(
                                 bbox=(d.bbox[0] + tx, d.bbox[1] + ty, d.bbox[2] + tx, d.bbox[3] + ty),
@@ -216,38 +246,63 @@ class FaceEncoder:
 
     @staticmethod
     def align_face(rgb: np.ndarray, kps: np.ndarray) -> np.ndarray:
-        matrix, _ = cv2.estimateAffinePartial2D(kps.astype(np.float32), ARCFACE_DST, method=cv2.LMEDS)
+        matrix = _similarity_transform(kps, ARCFACE_DST)
         if matrix is None:
             raise ValueError("Không căn chỉnh được khuôn mặt.")
         return cv2.warpAffine(rgb, matrix, (112, 112), borderValue=0.0)
 
+    def encode_aligned_batch(self, aligned_faces: list[np.ndarray]) -> list[np.ndarray | None]:
+        if not aligned_faces:
+            return []
+        blob = cv2.dnn.blobFromImages(
+            aligned_faces,
+            1.0 / 127.5,
+            (112, 112),
+            (127.5, 127.5, 127.5),
+            swapRB=False,
+            crop=False,
+        )
+        raw = self.rec_session.run(None, {self.rec_input: blob})[0]
+        vectors = np.asarray(raw, dtype=np.float32).reshape(len(aligned_faces), -1)
+        norms = np.linalg.norm(vectors, axis=1)
+        results: list[np.ndarray | None] = []
+        for idx in range(len(aligned_faces)):
+            norm = float(norms[idx])
+            if not np.isfinite(norm) or norm <= 0:
+                results.append(None)
+            else:
+                results.append(vectors[idx] / norm)
+        return results
+
     def encode_aligned(self, aligned_rgb: np.ndarray) -> np.ndarray:
-        blob = (aligned_rgb.astype(np.float32) - 127.5) / 127.5
-        blob = np.transpose(blob, (2, 0, 1))[None, ...]
-        vector = self.rec_session.run(None, {self.rec_input: blob})[0].ravel().astype(np.float32)
-        norm = float(np.linalg.norm(vector))
-        if not np.isfinite(norm) or norm <= 0:
+        vec = self.encode_aligned_batch([aligned_rgb])[0]
+        if vec is None:
             raise ValueError("Model không tạo được vector khuôn mặt hợp lệ.")
-        return vector / norm
+        return vec
 
     def detect_and_encode(
         self, rgb: np.ndarray, *, use_tiling: bool = False, score_thresh: float = 0.5
     ) -> list[tuple[DetectedFace, np.ndarray]]:
         faces = self.detector.detect(rgb, use_tiling=use_tiling, score_thresh=score_thresh)
-        results = []
+        valid_faces: list[DetectedFace] = []
+        aligned_list: list[np.ndarray] = []
         for face in faces:
             try:
-                aligned = self.align_face(rgb, face.kps)
-                vec = self.encode_aligned(aligned)
+                aligned_list.append(self.align_face(rgb, face.kps))
+                valid_faces.append(face)
             except ValueError:
                 continue
-            results.append((face, vec))
-        return results
+        vectors = self.encode_aligned_batch(aligned_list)
+        return [
+            (face, vec)
+            for face, vec in zip(valid_faces, vectors, strict=True)
+            if vec is not None
+        ]
 
     def embedding(self, file, detector=None):
         return self.encode_photo(load_photo(file), detector)[0]
 
-    def encode_photo(self, photo, detector=None):
+    def encode_photo(self, photo, detector=None, *, flip_tta: bool = True):
         rgb = np.asarray(photo.convert("RGB"))
         faces = self.detector.detect(rgb, use_tiling=False, score_thresh=0.45)
         if not faces:
@@ -255,7 +310,17 @@ class FaceEncoder:
         if len(faces) > 1:
             raise FaceDetectionError("Tìm thấy nhiều khuôn mặt. Hãy chọn ảnh chỉ có một người.")
         aligned = self.align_face(rgb, faces[0].kps)
-        vector = self.encode_aligned(aligned)
+        if flip_tta:
+            v1, v2 = self.encode_aligned_batch([aligned, cv2.flip(aligned, 1)])
+            if v1 is None or v2 is None:
+                raise ValueError("Model không tạo được vector khuôn mặt hợp lệ.")
+            combined = v1 + v2
+            norm = float(np.linalg.norm(combined))
+            if not np.isfinite(norm) or norm <= 0:
+                raise ValueError("Model không tạo được vector khuôn mặt hợp lệ.")
+            vector = combined / norm
+        else:
+            vector = self.encode_aligned(aligned)
         landmarks = None
         if detector is not None:
             try:
@@ -268,18 +333,43 @@ class FaceEncoder:
 class Recognizer(FaceEncoder):
     def __init__(self, samples):
         super().__init__()
-        features, labels = [], []
+        aligned_pairs: list[np.ndarray] = []
+        labels: list[int] = []
         for person, raw in samples:
-            try:
-                features.append(self.embedding(io.BytesIO(raw)))
-            except FaceDetectionError:
+            photo = load_photo(io.BytesIO(raw))
+            rgb = np.asarray(photo.convert("RGB"))
+            faces = self.detector.detect(rgb, use_tiling=False, score_thresh=0.45)
+            if len(faces) != 1:
                 continue
+            try:
+                aligned = self.align_face(rgb, faces[0].kps)
+            except ValueError:
+                continue
+            aligned_pairs.append(aligned)
+            aligned_pairs.append(cv2.flip(aligned, 1))
             labels.append(person)
-        self.people, indices = np.unique(labels, return_inverse=True)
+
+        features: list[np.ndarray] = []
+        valid_labels: list[int] = []
+        chunk_pairs = 16
+        for start in range(0, len(labels), chunk_pairs):
+            end = min(len(labels), start + chunk_pairs)
+            vecs = self.encode_aligned_batch(aligned_pairs[2 * start : 2 * end])
+            for offset, label in enumerate(labels[start:end]):
+                v1, v2 = vecs[2 * offset], vecs[2 * offset + 1]
+                if v1 is None or v2 is None:
+                    continue
+                combined = v1 + v2
+                norm = float(np.linalg.norm(combined))
+                if np.isfinite(norm) and norm > 0:
+                    features.append(combined / norm)
+                    valid_labels.append(label)
+
+        self.people, indices = np.unique(valid_labels, return_inverse=True)
         missing = {person for person, _ in samples} - set(self.people)
         if not len(self.people) or missing:
             raise ValueError("Không đủ ảnh hợp lệ để học toàn bộ danh tính trong SQLite.")
-        self.training_count = len(labels)
+        self.training_count = len(valid_labels)
 
         matrix = np.stack(features).astype(np.float64)
         targets = np.eye(len(self.people))[indices]

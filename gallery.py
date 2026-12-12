@@ -211,11 +211,10 @@ class FaceDirectory:
             self._cache_sig = self._db_signature()
             return profiles, matrix
 
-    def _load_samples(self):
-        profiles, matrix = self._load_matrix()
-        if matrix is None:
-            return []
-        return list(zip(profiles, matrix))
+    def _invalidate_cache(self):
+        with self._cache_lock:
+            self._version += 1
+            self._cache_sig = None
 
     def search(self, vector, threshold=MATCH_THRESHOLD):
         profiles, matrix = self._load_matrix()
@@ -289,8 +288,9 @@ class FaceDirectory:
                     (digest, profile_id, vector, thumbnail))
                 if not inserted.rowcount:
                     raise PhotoAlreadySaved(f"{filename} · Ảnh này đã có trong hồ sơ.")
-            self._version += 1
-            return self._get_profile(db, profile_id)
+            profile = self._get_profile(db, profile_id)
+        self._invalidate_cache()
+        return profile
 
     def _get_profile(self, db, profile_id):
         row = db.execute("""SELECT p.id, p.name, COUNT(s.photo_hash)
@@ -303,15 +303,16 @@ class FaceDirectory:
     def rename(self, profile_id, name):
         with closing(self.connect()) as db, db:
             db.execute("UPDATE profiles SET name = ? WHERE id = ?", (normalize_name(name), profile_id))
-            self._version += 1
-            return self._get_profile(db, profile_id)
+            profile = self._get_profile(db, profile_id)
+        self._invalidate_cache()
+        return profile
 
     def delete(self, profile_id):
         with closing(self.connect()) as db, db:
             deleted = db.execute("DELETE FROM profiles WHERE id = ?", (profile_id,))
             if not deleted.rowcount:
                 raise ProfileNotFound("Hồ sơ không còn tồn tại.")
-            self._version += 1
+        self._invalidate_cache()
 
     def profile_samples(self, profile_id):
         with closing(self.connect()) as db:
@@ -333,7 +334,7 @@ class FaceDirectory:
             )
             if not deleted.rowcount:
                 raise ProfileNotFound("Mẫu ảnh không còn tồn tại.")
-            self._version += 1
+        self._invalidate_cache()
 
     def stats(self):
         db_path = Path(self.path)

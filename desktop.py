@@ -12,7 +12,7 @@ from time import monotonic
 import cv2
 import numpy as np
 from PIL import Image
-from PySide6.QtCore import QPointF, QRect, QRectF, QSize, QTimer, Qt
+from PySide6.QtCore import QPointF, QRect, QRectF, QTimer, Qt
 from PySide6.QtGui import (
     QColor, QFont, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut,
 )
@@ -66,12 +66,6 @@ QFrame#MediaBar {{
     background-color: #F6F9F8;
     border: 1px solid #E2EAE6;
     border-radius: 9px;
-}}
-QLabel#PreviewArea {{
-    background-color: #EEF3F1;
-    color: {MUTED};
-    border-radius: 8px;
-    font-size: 13px;
 }}
 QLabel#Badge {{
     background-color: {ACCENT_SOFT};
@@ -1220,6 +1214,10 @@ class Matmoc(QWidget):
         self._seeking = False
         self.live_future = None
         self.live_result = None
+        self._stream_gen = 0
+        self._live_future_gen = 0
+        self._last_live_detections = None
+        self._static_state = None
         self._last_probe = 0.0
         self._avatar_cache: dict[int, QPixmap] = {}
         self._roster_cards: dict[int, PersonMatchCard] = {}
@@ -1442,6 +1440,7 @@ class Matmoc(QWidget):
         QShortcut(QKeySequence("Space"), self).activated.connect(self._space_toggle)
 
         self._update_roster([], 0, empty_msg="Chưa có khuôn mặt nào khớp hồ sơ.")
+        self.threshold_spin.valueChanged.connect(self._reapply_threshold)
         self.set_buttons()
         self.video_button.setFocus()
 
@@ -1479,8 +1478,8 @@ class Matmoc(QWidget):
 
     def _on_db_changed(self):
         self._avatar_cache.clear()
-        self._roster_order = ()
-        self._roster_cards.clear()
+        self._clear_roster_layout()
+        self._reapply_threshold()
 
     def set_buttons(self):
         busy = self.pending is not None
@@ -1591,6 +1590,7 @@ class Matmoc(QWidget):
 
     def stop_stream(self):
         self.stream_timer.stop()
+        self._stream_gen += 1
         if self.capture is not None:
             self.capture.release()
             self.capture = None
@@ -1602,11 +1602,13 @@ class Matmoc(QWidget):
         self.media_bar.setVisible(False)
         self.current_frame = None
         self.live_result = None
+        self._last_live_detections = None
         self._roster_order = ()
         self._roster_empty_msg = None
 
     def stop_and_reset(self):
         self.stop_stream()
+        self._static_state = None
         self.source = None
         self.left_title.setText("Luồng nhận diện")
         self.telemetry_pill.setText("Sẵn sàng")
@@ -1624,6 +1626,7 @@ class Matmoc(QWidget):
         if self.pending is not None:
             return
         self.stop_stream()
+        self._static_state = None
         cap = cv2.VideoCapture(str(path))
         if not cap.isOpened():
             cap.release()
@@ -1663,6 +1666,7 @@ class Matmoc(QWidget):
         if self.pending is not None:
             return
         self.stop_stream()
+        self._static_state = None
         cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
         if not cap.isOpened():
             cap.release()
@@ -1711,12 +1715,7 @@ class Matmoc(QWidget):
             self.current_frame = frame
             self._last_probe = 0.0
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            if self.live_future is None:
-                use_tiling = self.tiling_checkbox.isChecked()
-                threshold = float(self.threshold_spin.value())
-                self.live_future = self.live_executor.submit(
-                    self._recognize_frame, rgb.copy(), use_tiling, threshold
-                )
+            self._submit_live_probe(rgb)
             self._display_bgr_frame(frame, smooth=self.stream_paused)
 
     def _match_detections(self, detected, width: int, height: int, threshold: float, elapsed_ms: int):
@@ -1768,13 +1767,60 @@ class Matmoc(QWidget):
             elapsed_ms,
         )
 
-    def _recognize_frame(self, rgb, use_tiling: bool = False, threshold: float = MATCH_THRESHOLD):
+    def _detect_frame(self, rgb, use_tiling: bool = False):
         t0 = monotonic()
         encoder = self.directory.get_encoder()
         h, w = rgb.shape[:2]
         detected = encoder.detect_and_encode(rgb, use_tiling=use_tiling)
         elapsed_ms = int(round((monotonic() - t0) * 1000))
-        return self._match_detections(detected, w, h, threshold, elapsed_ms)
+        return detected, w, h, elapsed_ms
+
+    def _submit_live_probe(self, rgb):
+        if self.live_future is not None:
+            return
+        self._last_probe = monotonic()
+        self._live_future_gen = self._stream_gen
+        use_tiling = self.tiling_checkbox.isChecked()
+        self.live_future = self.live_executor.submit(
+            self._detect_frame, rgb.copy(), use_tiling
+        )
+
+    def _apply_live_detections(self, detected, width: int, height: int, elapsed_ms: int):
+        threshold = float(self.threshold_spin.value())
+        self.live_result = self._match_detections(detected, width, height, threshold, elapsed_ms)
+        _, matched_profiles, total_faces, color, identity_text, elapsed_ms = self.live_result
+        self.identity_label.setStyleSheet(f"color: {color}; font-size: 12.5px; font-weight: 600;")
+        self.identity_label.setText(identity_text)
+        mode_tag = "Tiling ON" if self.tiling_checkbox.isChecked() else "1× HD"
+        self.telemetry_pill.setText(
+            f"{total_faces} mặt · {len(matched_profiles)} khớp · {elapsed_ms} ms · {mode_tag}"
+        )
+        self._update_roster(matched_profiles, total_faces)
+
+    def _apply_static_result(self, photo: Image.Image, detected, elapsed_ms: int):
+        threshold = float(self.threshold_spin.value())
+        boxes, matched_profiles, total_faces, color, identity, elapsed_ms = self._match_detections(
+            detected, photo.width, photo.height, threshold, elapsed_ms
+        )
+        self.stage.set_image(photo, boxes=boxes)
+        mode_tag = "Tiling ON" if self.tiling_checkbox.isChecked() else "1× HD"
+        self.telemetry_pill.setText(
+            f"{total_faces} mặt · {len(matched_profiles)} khớp · {elapsed_ms} ms · {mode_tag}"
+        )
+        self.identity_label.setStyleSheet(f"color: {color}; font-size: 12.5px; font-weight: 700;")
+        self.identity_label.setText(identity)
+        self._update_roster(matched_profiles, total_faces)
+        if self.source is not None:
+            self.status_label.setStyleSheet(f"color: {MUTED}; font-size: 11.5px;")
+            self.status_label.setText(f"Đã tra cứu {self.source.name} ({total_faces} khuôn mặt).")
+
+    def _reapply_threshold(self):
+        if self._static_state is not None:
+            self._apply_static_result(*self._static_state)
+        elif self.capture is not None and self._last_live_detections is not None:
+            self._apply_live_detections(*self._last_live_detections)
+            if self.stream_paused and self.current_frame is not None:
+                self._display_bgr_frame(self.current_frame, smooth=True)
 
     def _display_bgr_frame(self, frame, *, smooth: bool, rgb=None):
         if rgb is None:
@@ -1790,21 +1836,20 @@ class Matmoc(QWidget):
             return
 
         if self.live_future is not None and self.live_future.done():
-            try:
-                self.live_result = self.live_future.result()
-            except Exception:
-                self.live_result = ([], [], 0, MUTED, "Chưa nhận diện được", 0)
-            self.live_future = None
-            _, matched_profiles, total_faces, color, identity_text, elapsed_ms = self.live_result
-            self.identity_label.setStyleSheet(f"color: {color}; font-size: 12.5px; font-weight: 600;")
-            self.identity_label.setText(identity_text)
-            mode_tag = "Tiling ON" if self.tiling_checkbox.isChecked() else "1× HD"
-            self.telemetry_pill.setText(
-                f"{total_faces} mặt · {len(matched_profiles)} khớp · {elapsed_ms} ms · {mode_tag}"
-            )
-            self._update_roster(matched_profiles, total_faces)
-            if self.stream_paused and self.current_frame is not None:
-                self._display_bgr_frame(self.current_frame, smooth=True)
+            future, self.live_future = self.live_future, None
+            gen = self._live_future_gen
+            if gen == self._stream_gen:
+                try:
+                    detected, w, h, elapsed_ms = future.result()
+                except Exception:
+                    self.live_result = ([], [], 0, MUTED, "Chưa nhận diện được", 0)
+                    self.identity_label.setStyleSheet(f"color: {MUTED}; font-size: 12.5px; font-weight: 600;")
+                    self.identity_label.setText("Chưa nhận diện được")
+                else:
+                    self._last_live_detections = (detected, w, h, elapsed_ms)
+                    self._apply_live_detections(detected, w, h, elapsed_ms)
+                if self.stream_paused and self.current_frame is not None:
+                    self._display_bgr_frame(self.current_frame, smooth=True)
 
         if self.stream_paused or self._seeking:
             return
@@ -1834,12 +1879,7 @@ class Matmoc(QWidget):
 
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         if self.live_future is None and monotonic() - self._last_probe >= 0.25:
-            self._last_probe = monotonic()
-            use_tiling = self.tiling_checkbox.isChecked()
-            threshold = float(self.threshold_spin.value())
-            self.live_future = self.live_executor.submit(
-                self._recognize_frame, rgb.copy(), use_tiling, threshold
-            )
+            self._submit_live_probe(rgb)
 
         self._display_bgr_frame(frame, smooth=False, rgb=rgb)
 
@@ -1847,6 +1887,7 @@ class Matmoc(QWidget):
         if self.pending is not None:
             return
         self.stop_stream()
+        self._static_state = None
         self.source = Path(path)
         self.left_title.setText(f"Tra cứu ảnh · {self.source.name}")
         self.telemetry_pill.setText(f"{self.source.name} · Đang phân tích…")
@@ -1859,12 +1900,11 @@ class Matmoc(QWidget):
             empty_hint=self.source.name,
         )
         use_tiling = self.tiling_checkbox.isChecked()
-        threshold = float(self.threshold_spin.value())
-        self.pending = self.executor.submit(self._analyze_image, self.source, use_tiling, threshold)
+        self.pending = self.executor.submit(self._analyze_image, self.source, use_tiling)
         self.set_buttons()
         self.poll_timer.start()
 
-    def _analyze_image(self, path: Path, use_tiling: bool, threshold: float):
+    def _analyze_image(self, path: Path, use_tiling: bool):
         data = read_photo_path(path)
         try:
             photo = load_photo(io.BytesIO(data))
@@ -1876,8 +1916,7 @@ class Matmoc(QWidget):
         encoder = self.directory.get_encoder()
         detected = encoder.detect_and_encode(rgb, use_tiling=use_tiling, score_thresh=0.45)
         elapsed_ms = int(round((monotonic() - t0) * 1000))
-        res = self._match_detections(detected, photo.width, photo.height, threshold, elapsed_ms)
-        return photo, res
+        return photo, detected, elapsed_ms
 
     def finish(self):
         if self.pending is None or not self.pending.done():
@@ -1885,23 +1924,16 @@ class Matmoc(QWidget):
         self.poll_timer.stop()
         future, self.pending = self.pending, None
         try:
-            photo, res = future.result()
+            photo, detected, elapsed_ms = future.result()
         except ValueError as error:
+            self._static_state = None
             self.show_error(str(error))
         except Exception:
+            self._static_state = None
             self.show_error("Không đọc được ảnh hoặc model. Hãy kiểm tra tệp rồi thử lại.")
         else:
-            boxes, matched_profiles, total_faces, color, identity, elapsed_ms = res
-            self.stage.set_image(photo, boxes=boxes)
-            mode_tag = "Tiling ON" if self.tiling_checkbox.isChecked() else "1× HD"
-            self.telemetry_pill.setText(
-                f"{total_faces} mặt · {len(matched_profiles)} khớp · {elapsed_ms} ms · {mode_tag}"
-            )
-            self.identity_label.setStyleSheet(f"color: {color}; font-size: 12.5px; font-weight: 700;")
-            self.identity_label.setText(identity)
-            self._update_roster(matched_profiles, total_faces)
-            self.status_label.setStyleSheet(f"color: {MUTED}; font-size: 11.5px;")
-            self.status_label.setText(f"Đã tra cứu {self.source.name} ({total_faces} khuôn mặt).")
+            self._static_state = (photo, detected, elapsed_ms)
+            self._apply_static_result(photo, detected, elapsed_ms)
         self.set_buttons()
 
     def show_error(self, message):
