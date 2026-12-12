@@ -2,7 +2,23 @@
 
 Matmoc là ứng dụng desktop native (PySide6) nhận diện và tra cứu nhiều khuôn mặt theo thời gian thực trên video, camera và ảnh tĩnh. Hệ thống dùng SCRFD-10G (`det_10g.onnx`) để phát hiện khuôn mặt & 5 điểm mốc, căn chỉnh tương đồng Umeyama và trích vector đặc trưng 512 chiều bằng ArcFace ResNet50 (`w600k_r50.onnx`) qua ONNX Runtime. Hồ sơ người dùng và xác thực quản trị được lưu trong SQLite. FastAPI cung cấp giao diện HTTP cục bộ dùng chung cơ sở dữ liệu.
 
-## Chạy thử trên Windows
+## Tải bản chạy ngay (Windows)
+
+Nếu không muốn cài đặt Python, tải trực tiếp tệp thực thi độc lập `Matmoc.exe` (Windows 64-bit, đã đóng gói sẵn hai model `det_10g.onnx` và `w600k_r50.onnx`) từ trang phát hành:
+
+- **Trang Release mới nhất**: [GitHub Releases](https://github.com/duong158/mat-moc/releases/latest)
+- **Tải trực tiếp `v1.0.0`**: [`Matmoc.exe`](https://github.com/duong158/mat-moc/releases/download/v1.0.0/Matmoc.exe) (~286,58 MB)
+- **SHA-256 (`Matmoc.exe`)**: `66ea967621dd3846d6ec34c425f71c533c132f0caf760e0a44249769bffe20cf`
+
+Kiểm tra toàn vẹn tệp bằng PowerShell trước khi chạy:
+
+```powershell
+Get-FileHash .\Matmoc.exe -Algorithm SHA256
+```
+
+Khi chạy `Matmoc.exe`, dữ liệu hồ sơ và tài khoản quản trị được lưu tại `face_profiles.sqlite3` cùng thư mục với tệp `.exe` (hoặc tự động chuyển sang `%LOCALAPPDATA%\Matmoc\face_profiles.sqlite3` nếu thư mục chứa `.exe` chỉ đọc).
+
+## Chạy từ mã nguồn (Windows)
 
 Mở PowerShell tại thư mục dự án (khuyến nghị Python 3.13):
 
