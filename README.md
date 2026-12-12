@@ -89,3 +89,5 @@ Bộ ORL do Olivetti Research Laboratory (AT&T Laboratories Cambridge) cung cấ
 - `test`: đánh giá phân loại tuyến tính (ridge regression trên vector ArcFace 512 chiều) cho 40 người ORL trên 80 ảnh kiểm thử.
 - `evaluate-search`: đăng ký mẫu của 20 người (`s1`–`s20`) rồi tra cứu bằng 40 ảnh giữ riêng của họ và 40 ảnh của 20 người lạ (`s21`–`s40`) tại ngưỡng mặc định `0,35`.
 - `unittest discover`: chạy kiểm thử tự động cho xác thực quản trị (`test_auth`), vòng đời hồ sơ (`test_gallery`) và bộ nhận diện (`test_recognition`).
+
+## Video demo: [DEMO](https://drive.google.com/file/d/1hMcmGF6fUZ5zhvatDPNP8t3T46jiT9Wf/view?usp=sharing)
