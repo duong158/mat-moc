@@ -2,3 +2,4 @@ __pycache__/
 .venv/
 .agents/
 /face_profiles.sqlite3*
+models/w600k_r50.onnx

@@ -102,12 +102,49 @@ def evaluate_search():
     print(f"Anh truy van khong co dung mot mat: {invalid}")
 
 
+def seed_demo(directory=None):
+    from contextlib import closing
+    from PIL import Image
+    from gallery import FaceDirectory, PhotoAlreadySaved
+
+    directory = directory or FaceDirectory()
+    examples_dir = ROOT / "examples"
+    examples_dir.mkdir(exist_ok=True)
+    with closing(sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True)) as db:
+        enroll_rows = db.execute(
+            "SELECT person, shot, pgm FROM samples WHERE person IN (1, 2, 3) AND shot <= 3 ORDER BY person, shot"
+        ).fetchall()
+        probe_rows = db.execute(
+            "SELECT person, shot, pgm FROM samples WHERE (person = 2 AND shot = 9) OR (person = 20 AND shot = 9)"
+        ).fetchall()
+
+    by_person = {}
+    for person, shot, raw in enroll_rows:
+        by_person.setdefault(person, []).append((f"s{person}-{shot}.pgm", raw))
+
+    added = 0
+    for person, photos in by_person.items():
+        try:
+            directory.enroll(photos, name=f"Mẫu ORL s{person}")
+            added += 1
+        except PhotoAlreadySaved:
+            pass
+
+    probe_names = {(2, 9): "s2-9.png", (20, 9): "stranger-s20-9.png"}
+    for person, shot, raw in probe_rows:
+        target = examples_dir / probe_names[(person, shot)]
+        if not target.exists():
+            Image.open(io.BytesIO(raw)).save(target, format="PNG")
+    return added
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("prepare").add_argument("--archive", type=Path)
     commands.add_parser("test")
     commands.add_parser("evaluate-search", help="Measure ORL search for enrolled and unseen identities")
+    commands.add_parser("seed-demo", help="Enroll sample ORL profiles and export demo probe images")
     commands.add_parser("predict").add_argument("image", type=Path)
     args = parser.parse_args()
     if args.command == "prepare":
@@ -117,6 +154,10 @@ def main():
         parser.error("Chay python app.py prepare truoc.")
     if args.command == "evaluate-search":
         evaluate_search()
+        return
+    if args.command == "seed-demo":
+        added = seed_demo()
+        print(f"Da nap {added} ho so mau vao co so du lieu va anh thu trong examples/.")
         return
     from face_mesh import FaceDetectionError, create_landmarker
 

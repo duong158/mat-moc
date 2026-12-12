@@ -1,6 +1,6 @@
 # matmoc
 
-Matmoc là ứng dụng desktop tra cứu ảnh chân dung trong danh sách người đã đăng ký. Ứng dụng dùng MediaPipe để tìm điểm mốc, OpenCV SFace để trích đặc trưng khuôn mặt và SQLite để lưu hồ sơ. FastAPI cung cấp giao diện HTTP cục bộ dùng cùng dữ liệu. Dự án cũng có chế độ demo và bộ kiểm thử riêng cho 40 danh tính ORL (s1 đến s40).
+Matmoc là ứng dụng desktop native (PySide6) tra cứu ảnh chân dung trong danh sách người đã đăng ký. Ứng dụng dùng MediaPipe để tìm điểm mốc, OpenCV SFace để trích đặc trưng khuôn mặt và SQLite để lưu hồ sơ. FastAPI cung cấp giao diện HTTP cục bộ dùng cùng dữ liệu. Dự án cũng có chế độ demo và bộ kiểm thử riêng cho 40 danh tính ORL (s1 đến s40).
 
 ## Chạy thử trên Windows
 
@@ -39,15 +39,11 @@ Mở [Swagger UI](http://127.0.0.1:8000/docs) để gọi API. API dùng cho má
 | DELETE | `/profiles/{id}` | Xóa hồ sơ và toàn bộ mẫu |
 | POST | `/search` | Multipart gồm một tệp `photo`, trả trạng thái `matched`, `unknown` hoặc `empty` |
 
-## Xem lưới điểm khuôn mặt
+## Demo nhanh, luồng video chính và camera
 
-Nút **Demo ORL** hiển thị lưới và mã dự đoán cho ảnh mẫu đi kèm. Lần đầu có thể cần vài giây để học bộ phân loại ORL từ SQLite. Sau khi phân tích một ảnh, có thể dùng **Lưu PNG** để lưu hai ảnh cạnh nhau và **Xuất JSON** để lưu graph.
-
-```powershell
-.\.venv\Scripts\python desktop.py --demo
-```
-
-Bỏ `--demo` để mở cửa sổ trống.
+- Khi chạy `python desktop.py`, ứng dụng tự động phát video mẫu [sample-face.mp4](examples/sample-face.mp4) ở khung bên trái, vẽ khung nhận diện thời gian thực và hiển thị ảnh người khớp cùng tên ở khung bên phải.
+- Bấm **Mở video** để chọn tệp video khác, **Bật camera** để chuyển sang webcam trực tiếp, hoặc **Đăng ký khung hình** để lưu ngay khuôn mặt đang xuất hiện trên video/camera vào cơ sở dữ liệu.
+- Bấm **Tra cứu ảnh** (hoặc chọn trên thanh **Thử nhanh**: `Ảnh s1 (Khớp)`, `Ảnh s2 (Khớp)`, `Người lạ s20 (Từ chối)`) để đối chiếu ảnh tĩnh. Sau khi phân tích ảnh tĩnh, có thể dùng **Lưu PNG** và **Xuất JSON**.
 
 [MediaPipe Face Landmarker](https://developers.google.com/edge/mediapipe/solutions/vision/face_landmarker) ước lượng 478 điểm mốc trên khuôn mặt. Lệnh sau tạo ảnh PNG đặt ảnh gốc cạnh ảnh có lưới và xuất tọa độ cùng danh sách cạnh ra JSON.
 
